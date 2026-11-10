@@ -1,8 +1,9 @@
 //! What is due at a moment: each reminder's state, and the alerts the due ones make — listed one
 //! by one, or counted per topic — in the order they're shown.
 //!
-//! A reminder shows from its notice ahead of its date. On the date it is due today; after it, a
-//! sticky reminder is overdue until it is marked, and any other lapses. A chore is pending until it
+//! A reminder shows from its notice ahead of its date — never before its date before has ended,
+//! so a round marked keeps it quiet for the rest of its day. On the date it is due today; after
+//! it, a sticky reminder is overdue until it is marked, and any other lapses. A chore is pending until it
 //! is done. Sticky reminders and chores are counted per topic; the rest are listed.
 
 use std::cmp::Ordering;
@@ -47,19 +48,19 @@ pub fn state(
         round.and_then(|entry| entry.due.as_deref()).is_some_and(|key| occurrence.handled_by(key))
     };
     let (latest, next) = reminder.timing.around(now);
-    if let Some(latest) = latest
-        && !handled(&latest)
+    if let Some(latest) = &latest
+        && !handled(latest)
     {
         if *now < latest.end() {
-            return State::Today(latest);
+            return State::Today(latest.clone());
         }
         if settings.sticky {
-            return State::Overdue(latest);
+            return State::Overdue(latest.clone());
         }
     }
     if let Some(next) = next
         && !handled(&next)
-        && within_notice(&next, settings.notice, now)
+        && within_notice(&next, latest.as_ref(), settings.notice, now)
     {
         return State::Upcoming(next);
     }
@@ -67,8 +68,18 @@ pub fn state(
 }
 
 /// Whether `now` is within `notice` before `occurrence` — always, for a notice too long to count
-/// back.
-fn within_notice(occurrence: &Occurrence, notice: jiff::Span, now: &Zoned) -> bool {
+/// back — and past the end of `previous`, the date before it: a notice never reaches back into
+/// the date before, so a round marked keeps its reminder quiet for the rest of its day (the
+/// developer's call: a `daily` one marked today stays quiet until tomorrow, whatever its notice).
+fn within_notice(
+    occurrence: &Occurrence,
+    previous: Option<&Occurrence>,
+    notice: jiff::Span,
+    now: &Zoned,
+) -> bool {
+    if previous.is_some_and(|previous| *now < previous.end()) {
+        return false;
+    }
     match occurrence.start.checked_sub(notice) {
         Ok(from) => *now >= from,
         Err(_) => true,
@@ -278,6 +289,44 @@ mod tests {
     fn a_chore_is_pending() {
         let chores = topic("housefix", "pending = '''\n-  Fix the door\n'''\n");
         assert_eq!(state_at(&chores, None, "2026-11-06T09:00"), State::Pending);
+    }
+
+    /// A notice never reaches back into the date before: a round marked keeps its reminder quiet
+    /// for the rest of its day, however long the notice — and where the dates are further apart
+    /// than the notice, nothing changes.
+    #[test]
+    fn a_marked_round_keeps_quiet_for_the_rest_of_its_day() {
+        let routine = topic(
+            "routine",
+            "recurring = true\nnotice = \"1 week\"\npending = '''\ndaily  Water the plants\nmon  Trash\nlast  Pay the card\n'''\n",
+        );
+        let state_of = |index: usize, round: Option<&Entry>, now: &str| {
+            kind(&state(&routine.reminders[index], &routine.settings, round, &at(now)))
+        };
+        let watered = round("Water the plants", "2026-11-09"); // a Monday
+        assert_eq!(state_of(0, None, "2026-11-09T09:00"), "today 2026-11-09");
+        assert_eq!(
+            state_of(0, Some(&watered), "2026-11-09T09:00"),
+            "quiet",
+            "marked: quiet till the day is over"
+        );
+        assert_eq!(state_of(0, Some(&watered), "2026-11-10T00:00"), "today 2026-11-10");
+        let trash = round("Trash", "2026-11-09");
+        assert_eq!(
+            state_of(1, Some(&trash), "2026-11-09T20:00"),
+            "quiet",
+            "Monday's round marked, on Monday"
+        );
+        assert_eq!(
+            state_of(1, Some(&trash), "2026-11-10T00:00"),
+            "upcoming 2026-11-16",
+            "from Tuesday on"
+        );
+        assert_eq!(
+            state_of(2, None, "2026-11-23T09:00"),
+            "upcoming 2026-11-30",
+            "a month apart: as before"
+        );
     }
 
     /// A reminder timed later today is coming; once its moment is come, it lapses, or — sticky —

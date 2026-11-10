@@ -1,11 +1,15 @@
-# A weekly routine: a weekday's first three letters, several joined by commas, and a time after one space.
+# A routine: every day, or by the weekday's first three letters — several joined by commas —
+# and a time after one space.
 
 recurring = true
 
 pending = '''
 # Timing          Reminder
+daily             Water the plants
 mon               Take out the trash
 mon,thu 18:00     Piano lesson
 # what the short forms can't say, as cron says it: every weekday
 * * * * mon-fri   Pack the lunchboxes
+# and what cron can't say, as ISO 8601 repeats it: every other Monday, from November 9th
+R/2026-11-09/P2W  Clean the windows
 '''

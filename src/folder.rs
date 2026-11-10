@@ -73,22 +73,31 @@ pub const EXAMPLES: &[(&str, &str)] = &[
     ("bills.toml", include_str!("../examples/bills.toml")),
     ("birthday.toml", include_str!("../examples/birthday.toml")),
     ("deadlines.toml", include_str!("../examples/deadlines.toml")),
+    ("events.toml", include_str!("../examples/events.toml")),
     ("housefix.toml", include_str!("../examples/housefix.toml")),
     ("routine.toml", include_str!("../examples/routine.toml")),
 ];
 
-/// Give `folder` the example files, in its `examples/` — unless it has that already: once there,
-/// they're the user's to keep, change or delete. Returns whether they were written.
-pub fn write_examples(folder: &Path) -> io::Result<bool> {
+/// What an installed example opens with: whose it is, and that it is rewritten.
+pub const INSTALLED_NOTE: &str =
+    "# terminalert's example, rewritten at every install: copy it up a folder to make it yours.\n";
+
+/// Give `folder` the example files, in its `examples/` — anew each time, so they keep in step with
+/// the format: they're terminalert's, never read as reminders, and each says so on its first line
+/// ([`INSTALLED_NOTE`]). An example that is missing or changed is written; one as it is, left be.
+/// Returns how many were written.
+pub fn write_examples(folder: &Path) -> io::Result<usize> {
     let examples = folder.join(words::EXAMPLES_DIR);
-    if examples.symlink_metadata().is_ok() {
-        return Ok(false);
-    }
     std::fs::create_dir_all(&examples)?;
+    let mut written = 0;
     for (name, text) in EXAMPLES {
-        std::fs::write(examples.join(name), text)?;
+        let (path, wanted) = (examples.join(name), format!("{INSTALLED_NOTE}{text}"));
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(wanted.as_str()) {
+            std::fs::write(&path, wanted)?;
+            written += 1;
+        }
     }
-    Ok(true)
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -159,15 +168,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The examples are written once, into `examples/`; after that they're the user's.
+    /// The examples keep in step: each written anew when it is missing or changed — saying it is
+    /// an example, and still reading cleanly — and left be when it is as it should be.
     #[test]
-    fn the_examples_are_written_once() {
+    fn the_examples_are_kept_in_step() {
         let dir = scratch("examples");
-        assert!(write_examples(&dir).unwrap());
-        assert_eq!(std::fs::read_dir(dir.join("examples")).unwrap().count(), EXAMPLES.len());
-        std::fs::remove_file(dir.join("examples/bills.toml")).unwrap();
-        assert!(!write_examples(&dir).unwrap(), "not again");
-        assert!(!dir.join("examples/bills.toml").exists(), "the user's deletion stands");
+        assert_eq!(write_examples(&dir).unwrap(), EXAMPLES.len());
+        let (bills, routine) = (dir.join("examples/bills.toml"), dir.join("examples/routine.toml"));
+        let text = std::fs::read_to_string(&bills).unwrap();
+        assert!(text.starts_with(INSTALLED_NOTE), "{text}");
+        assert!(Topic::parse(&bills, text).problems.is_empty(), "the note is a comment");
+        std::fs::remove_file(&bills).unwrap();
+        std::fs::write(&routine, "edited").unwrap();
+        assert_eq!(write_examples(&dir).unwrap(), 2, "the missing one and the changed one");
+        assert_eq!(write_examples(&dir).unwrap(), 0, "nothing to do");
         assert!(topic_files(&dir).unwrap().is_empty(), "examples aren't topics");
         let _ = std::fs::remove_dir_all(&dir);
     }

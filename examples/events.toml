@@ -1,0 +1,14 @@
+# Events on rarer rhythms: yearly ones by their date; every few months or years, as ISO 8601
+# repeats them — R/<first date>/<period>, the period in months (M), years (Y), weeks (W) or days (D).
+
+recurring = true
+notice = "2 weeks"
+
+pending = '''
+# Timing          Reminder
+12-31             New Year's Eve party
+# every 6 months, from December 1st, 2026
+R/2026-12-01/P6M  Dental check-up
+# every 4 years, from July 14th, 2028
+R/2028-07-14/P4Y  Summer Olympics open
+'''

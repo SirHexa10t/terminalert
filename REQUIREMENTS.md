@@ -40,15 +40,22 @@ before: subject, Task, Deadline — the `.done` files still read entries written
    Each is optional: its default is the project's own, in `template.toml` (requirement 15) —
    `recurring = false`, `notice = "1 day"`, `sticky = false`, `urgency = 3`.
 3. **The timing gives the reminder's dates; `notice` is measured back from them.** A bill due on
-   the 20th with a notice of five days reminds from the 15th.
+   the 20th with a notice of five days reminds from the 15th. A notice never reaches back past the
+   date before (decided 2026-11-10): a round marked keeps its reminder quiet for the rest of its
+   day — a `daily` one marked today stays quiet until tomorrow, a `mon` one with a week's notice
+   until Tuesday — while dates further apart than the notice (`last`, a week ahead) are as before.
 4. **Chores — reminders without a timing — have `-` in its place**, and belong to to-do files:
    pending until done.
 5. **Timings**: a date — `2026-11-20` once, `04-12` every year — and for anything else cron, an
    existing system rather than one of our own: `* * 9 2-12/2 *` is the 9th of every second month,
    from February. Cron as crontab writes it — five fields, minute first — with `* *` for the time
    meaning all day (`* * 1 * *`), and a time otherwise (`30 9 1 * *`). A few short forms stay:
-   `daily`, `mon` (or `mon,thu`), and `last`, a month's last day; after a date or a short form, a
-   time may follow (`2026-11-20 10:30`, `mon 18:00`). Recurring files take repeating timings — a
+   `daily`, `mon` (or `mon,thu`), a day of every month as an ordinal (`20th`, decided 2026-11-10;
+   a month without the day is skipped, as cron skips it), and `last`, a month's last day. What
+   cron can't say — every 4 years, every other week — is ISO 8601's repeat, another existing
+   system (decided 2026-11-10): `R/2028-07-14/P4Y`, a first date and a period of whole years,
+   months, weeks or days, each date counted from the first so that a month's end doesn't drift.
+   After a date, a short form or a repeat, a time may follow (`2026-11-20 10:30`, `mon 18:00`). Recurring files take repeating timings — a
    full date there repeats every year — and to-do files take full dates, or `-`. `template.toml`
    specifies cron's usages in detail, and the examples make the order unmistakable (month before
    day), as sequencer's `example_profile.toml` teaches its format.
@@ -72,9 +79,13 @@ before: subject, Task, Deadline — the `.done` files still read entries written
    `~/.config/terminalert` — and bashrs hands it `~/.bashrs/user-custom/terminalert/` instead, as a
    bare `autokey_apply` hands sequencer `~/.bashrs/user-custom/sequencer` (bashrs moves none of
    sequencer's folders: it passes its own). The folder holds the user's files and, beside each, its
-   `.done` file; the defaults stay in the project (requirement 15). A first install creates the
-   folder, with the example files in `examples/` (not read as topics, so their made-up reminders
-   never show).
+   `.done` file; the defaults stay in the project (requirement 15). The install creates the
+   folder, and every install writes the example files anew into its `examples/` (decided
+   2026-11-10), so they keep in step with the format: they're terminalert's, never read as topics —
+   their made-up reminders never show — and each opens saying it is rewritten, to copy up a folder
+   to make one the user's own. `template.toml` isn't installed: bashrs's users will have
+   terminalert's repository, and its template, once bashrs takes terminalert from its remote
+   (developer's call, 2026-11-10).
 10. **When reminders show**: the sourcefile ends with one simple call to terminalert, the same every
     time — a command that checks the user's files and prints what is due — made where bashrs's red
     warning for outdated user files is: at the very end, in a terminal's first shell. The alerts
@@ -135,7 +146,7 @@ start (`conf/greeting.rs`), and has kept other start-up additions near 0.3 ms. M
 | a program that does nothing (`/bin/true`) | ~0.25 ms |
 | an empty Rust program | ~0.3 ms |
 | bashrs's binary doing nothing (`bashrs --version`) | ~0.9 ms |
-| `terminalert show`, its own binary, over the six example files | ~0.9 ms |
+| `terminalert show`, its own binary, over six example files | ~0.9 ms |
 | `bashrs remind`, the call the sourcefile makes, over the same files | ~1.4 ms |
 | `rayon`'s first use, on a 32-thread CPU (it starts a thread per core) | ~0.55 ms more |
 
@@ -291,7 +302,11 @@ Every name is a working name, each in one place:
 - **A done table in the topic's file**, and a record of handled rounds in
   `~/.bashrs/user-appdata/` — finished reminders and handled rounds go to `<topic>.done`.
 - **An empty timing for a chore** — `-` marks it.
-- **Short forms cron already says**: a bare day (`12`, cron's `* * 12 * *`), `02-last`, `2/2`.
+- **Short forms cron already says**: `02-last`, `2/2`; a bare day (`12`) — the ordinal `12th`
+  says it (2026-11-10).
+- **A cron row overriding its file's `recurring`** (2026-11-10) — a recurring file's rows already
+  set their own rhythm (monthly rent beside every-2-months water); a repeating row goes in a
+  recurring file, and a to-do file's rows all leave it when marked.
 - **Cron's `@daily`-style words** — `@daily` is `0 0 * * *` (crontab(5)), one moment at midnight,
   not the whole day: a reminder there would pass as its day begins. `daily` says the whole day.
 - **"subject", "Task", "Deadline"** (2026-11-10) — a birthday isn't a task, nor its date a
@@ -301,7 +316,8 @@ Every name is a working name, each in one place:
 
 ## Later
 
-- **Every other week** — cron can't say it; a short form for it, if wanted.
+- **ISO 8601's counted repeats** (`R6/2026-01-10/P1M`, six payments): the count is read two ways —
+  six dates, or the first and six more — so it is refused until that's settled.
 - **Importing `.ics` exports** from calendar apps.
 - **Editing reminders through forms** — bashrs's backlog: "Calendaric notifications and notes
   could go into comfygurations".

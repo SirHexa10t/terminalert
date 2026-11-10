@@ -2,9 +2,10 @@
 //!
 //! A timing is a date — `2026-11-20` once, `04-12` every year — or, for anything else, cron as
 //! crontab writes it: five fields, minute hour day-of-month month weekday. A few short forms are
-//! cron underneath (`daily`, `mon`, `mon,thu`, `last`), and a date or a short form may carry a
-//! time after it (`2026-11-20 10:30`, `mon 18:00`); cron says its own time, `* *` for the whole
-//! day. `-` is no timing: a chore.
+//! cron underneath (`daily`, `mon`, `mon,thu`, `20th`, `last`). What cron can't say — every 4
+//! years, every other week — is ISO 8601's repeat: `R/2028-07-14/P4Y`, a first date and a period.
+//! A date, a short form or a repeat may carry a time after it (`2026-11-20 10:30`, `mon 18:00`);
+//! cron says its own time, `* *` for the whole day. `-` is no timing: a chore.
 //!
 //! Where a timing may be written depends on its file: a recurring file's reminders come back, so
 //! they take repeating timings — a full date there repeats every year from it — and a to-do
@@ -26,6 +27,19 @@ pub enum Timing {
     Once { date: Date, time: Option<Time> },
     /// Repeating: cron, as the short forms are too.
     Repeating(Box<Repeat>),
+    /// Repeating by a period from a first date: ISO 8601's repeat, `R/2028-07-14/P4Y`.
+    Interval(Interval),
+}
+
+/// ISO 8601's repeat — a first date, and the period between its dates — unbounded.
+#[derive(Debug, Clone)]
+pub struct Interval {
+    /// The first date.
+    start: Date,
+    /// Each date's time, if it has one; the whole day if not.
+    time: Option<Time>,
+    /// The period between the dates: whole days, weeks, months or years.
+    period: jiff::Span,
 }
 
 /// A repeating timing: a cron pattern, and the date it starts from, if any.
@@ -106,7 +120,7 @@ impl Timing {
             [form, time] => short(form, Some(parse_time(time)?), recurring)?,
             _ => return Err(unreadable(text)),
         };
-        if !recurring && matches!(timing, Timing::Repeating(_)) {
+        if !recurring && matches!(timing, Timing::Repeating(_) | Timing::Interval(_)) {
             return Err(format!(
                 "`{text}` repeats, and this is a to-do file: give a full date (2026-04-12), or set `recurring = true`"
             ));
@@ -123,6 +137,7 @@ impl Timing {
                 if once.start <= *now { (Some(once), None) } else { (None, Some(once)) }
             }
             Timing::Repeating(repeat) => (repeat.latest(now), repeat.next(now)),
+            Timing::Interval(interval) => (interval.latest(now), interval.next(now)),
         }
     }
 
@@ -143,6 +158,7 @@ impl Timing {
     pub fn since(&self) -> Option<Date> {
         match self {
             Timing::Repeating(repeat) => repeat.since(),
+            Timing::Interval(interval) => Some(interval.start),
             Timing::None | Timing::Once { .. } => None,
         }
     }
@@ -158,6 +174,9 @@ impl Timing {
                     && repeat.days().len() == 1
                     && repeat.months().len() == 1
             }
+            Timing::Interval(interval) => {
+                interval.period.fieldwise() == jiff::Span::new().years(1).fieldwise()
+            }
             Timing::None | Timing::Once { .. } => false,
         }
     }
@@ -166,7 +185,7 @@ impl Timing {
 /// What can't be read as a timing, said with what can.
 fn unreadable(text: &str) -> String {
     format!(
-        "can't read the timing `{text}`: write a date (2026-11-20; 04-12 for every year), `{}`, a weekday (`mon`, `mon,thu`), `{}`, cron's five fields, or `{}` for none",
+        "can't read the timing `{text}`: write a date (2026-11-20; 04-12 for every year), `{}`, a weekday (`mon`, `mon,thu`), a day of the month (`20th`), `{}`, a repeat (`R/2028-07-14/P4Y`), cron's five fields, or `{}` for none",
         words::DAILY,
         words::LAST,
         words::NO_TIMING
@@ -192,6 +211,14 @@ fn short(form: &str, time: Option<Time>, recurring: bool) -> Result<Timing, Stri
     if let Some(days) = weekdays(form) {
         return cron("*", "*", &days);
     }
+    if let Some(day) = ordinal(form) {
+        return cron(&day?.to_string(), "*", "*");
+    }
+    if let Some(repeat) = form.strip_prefix(['R', 'r'])
+        && repeat.contains('/')
+    {
+        return Interval::parse(form, repeat, time).map(Timing::Interval);
+    }
     let parts: Vec<&str> = form.split('-').collect();
     if !parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
         return Err(unreadable(form));
@@ -215,6 +242,18 @@ fn short(form: &str, time: Option<Time>, recurring: bool) -> Result<Timing, Stri
         }
         _ => Err(unreadable(form)),
     }
+}
+
+/// The day of the month an ordinal names — `1st`, `2nd`, `20th`, `31st` — if `form` is one; or why
+/// it can't be one.
+fn ordinal(form: &str) -> Option<Result<u8, String>> {
+    let lower = form.to_ascii_lowercase();
+    let digits = words::ORDINAL_SUFFIXES.iter().find_map(|suffix| lower.strip_suffix(suffix))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day = digits.parse::<u8>().ok().filter(|day| (1..=31).contains(day));
+    Some(day.ok_or_else(|| format!("`{form}` isn't a day of the month: 1st to 31st")))
 }
 
 /// `year-month-day`, if that is a date.
@@ -370,6 +409,120 @@ impl Repeat {
         } else {
             Occurrence { start: at.clone(), all_day: false }
         }
+    }
+}
+
+impl Interval {
+    /// The repeat `written` writes — `R/2028-07-14/P4Y`, `R/2026-11-09/P2W`; `repeat` is what follows
+    /// its `R` — with the time written after it, if any.
+    fn parse(written: &str, repeat: &str, time: Option<Time>) -> Result<Interval, String> {
+        let wrong = || {
+            format!(
+                "can't read the repeat `{written}`: write R/<first date>/<period>, like R/2028-07-14/P4Y"
+            )
+        };
+        let Some(("", rest)) = repeat.split_once('/') else {
+            return Err(format!(
+                "`{written}` gives a count of repeats, which isn't taken: write R/<first date>/<period>, for no end"
+            ));
+        };
+        let (start, period) = rest.split_once('/').ok_or_else(wrong)?;
+        let (start, start_time) = match start.split_once(['T', 't']) {
+            Some((date, at)) => (date, Some(parse_time(at)?)),
+            None => (start, None),
+        };
+        let start: Date = start.parse().map_err(|_| not_a_date(start))?;
+        let time = match (time, start_time) {
+            (Some(_), Some(_)) => return Err(format!("`{written}` has a time already: write one")),
+            (time, start_time) => time.or(start_time),
+        };
+        // Whole days at the least: a period that is its own years, months, weeks and days.
+        let whole = |span: &jiff::Span| {
+            let calendar = jiff::Span::new()
+                .years(span.get_years())
+                .months(span.get_months())
+                .weeks(span.get_weeks())
+                .days(span.get_days());
+            span.fieldwise() == calendar.fieldwise()
+        };
+        let period = period
+            .starts_with(['P', 'p'])
+            .then(|| period.parse::<jiff::Span>().ok())
+            .flatten()
+            .filter(|span| whole(span) && span.is_positive())
+            .ok_or_else(|| {
+                format!(
+                    "can't read the period `{period}`: write whole years, months, weeks or days, ISO 8601's way — P4Y, P2M, P2W, P10D"
+                )
+            })?;
+        Ok(Interval { start, time, period })
+    }
+
+    /// Its first date.
+    pub fn start(&self) -> Date {
+        self.start
+    }
+
+    /// Each date's time, if it has one.
+    pub fn time(&self) -> Option<Time> {
+        self.time
+    }
+
+    /// The period between its dates.
+    pub fn period(&self) -> jiff::Span {
+        self.period
+    }
+
+    /// Its date number `index`, from 0: the first date and the period `index` times — counted from
+    /// the first each time, so a month's end doesn't drift (January 31st, February 28th, March 31st).
+    fn nth(&self, index: i64) -> Option<Date> {
+        self.start.checked_add(self.period.checked_mul(index).ok()?).ok()
+    }
+
+    /// The number of its last date on or before `day` — none before its first.
+    fn on_or_before(&self, day: Date) -> Option<i64> {
+        if day < self.start {
+            return None;
+        }
+        let span = |unit: i64, days: f64| unit as f64 * days;
+        let period = &self.period;
+        let days = span(period.get_years().into(), 365.2425)
+            + span(period.get_months().into(), 30.436875)
+            + span(period.get_weeks().into(), 7.0)
+            + span(period.get_days().into(), 1.0);
+        let elapsed = self.start.until(day).map_or(0, |span| span.get_days());
+        // An estimate from the average length of the period, then put right, a step or two.
+        let mut index = (f64::from(elapsed) / days).floor() as i64;
+        while index > 0 && self.nth(index).is_none_or(|date| date > day) {
+            index -= 1;
+        }
+        while self.nth(index + 1).is_some_and(|date| date <= day) {
+            index += 1;
+        }
+        Some(index)
+    }
+
+    /// Its date `now` is on, or the last before it.
+    fn latest(&self, now: &Zoned) -> Option<Occurrence> {
+        let index = self.on_or_before(now.date())?;
+        let on = occurrence_on(self.nth(index)?, self.time, now);
+        if on.start <= *now {
+            return Some(on);
+        }
+        let before = index.checked_sub(1).filter(|before| *before >= 0)?;
+        Some(occurrence_on(self.nth(before)?, self.time, now))
+    }
+
+    /// Its first date after `now`.
+    fn next(&self, now: &Zoned) -> Option<Occurrence> {
+        let Some(index) = self.on_or_before(now.date()) else {
+            return Some(occurrence_on(self.start, self.time, now));
+        };
+        let on = occurrence_on(self.nth(index)?, self.time, now);
+        if on.start > *now {
+            return Some(on);
+        }
+        Some(occurrence_on(self.nth(index + 1)?, self.time, now))
     }
 }
 
@@ -582,6 +735,80 @@ mod tests {
         );
         assert_eq!(recurring("1990-04-12").since(), Some(jiff::civil::date(1990, 4, 12)));
         assert_eq!(recurring("04-12").since(), None);
+    }
+
+    /// A day of the month as an ordinal is that day of every month; a month without the day is
+    /// skipped, as cron skips it.
+    #[test]
+    fn an_ordinal_is_that_day_of_every_month() {
+        let now = at("2026-11-10T09:00");
+        assert_eq!(days(&recurring("20th").upcoming(&now, 2)), ["2026-11-20", "2026-12-20"]);
+        assert_eq!(days(&recurring("1st").upcoming(&now, 1)), ["2026-12-01"]);
+        assert_eq!(
+            days(&recurring("31st").upcoming(&now, 2)),
+            ["2026-12-31", "2027-01-31"],
+            "no 31st in November"
+        );
+        assert_eq!(days(&recurring("2ND 09:00").upcoming(&now, 1)), ["2026-12-02T09:00"]);
+        for wrong in ["32nd", "0th"] {
+            let why = Timing::parse(wrong, true).unwrap_err();
+            assert!(why.contains("isn't a day of the month"), "{wrong}: {why}");
+        }
+        assert!(
+            Timing::parse("20th", false).unwrap_err().contains("repeats"),
+            "a to-do file's dates come once"
+        );
+    }
+
+    /// ISO 8601's repeat: a first date and a period of whole days or more — each date counted from
+    /// the first, so a month's end doesn't drift — and nothing before the first date.
+    #[test]
+    fn a_repeat_counts_its_periods_from_its_first_date() {
+        let now = at("2026-11-10T09:00");
+        let olympics = recurring("R/2028-07-14/P4Y");
+        assert_eq!(olympics.around(&now).0, None, "nothing before its first date");
+        assert_eq!(days(&olympics.upcoming(&now, 3)), ["2028-07-14", "2032-07-14", "2036-07-14"]);
+        let (latest, next) = recurring("R/2026-11-09/P2W").around(&now);
+        assert_eq!(
+            (latest.unwrap().key(), next.unwrap().key()),
+            ("2026-11-09".into(), "2026-11-23".into())
+        );
+        let month_ends = recurring("R/2026-01-31/P1M").upcoming(&at("2026-01-31T12:00"), 3);
+        assert_eq!(days(&month_ends), ["2026-02-28", "2026-03-31", "2026-04-30"]);
+        assert_eq!(
+            days(&recurring("R/2026-11-09/P2W 18:00").upcoming(&now, 1)),
+            ["2026-11-23T18:00"]
+        );
+        assert_eq!(
+            days(&recurring("R/2026-11-09T18:00/P2W").upcoming(&now, 1)),
+            ["2026-11-23T18:00"]
+        );
+        assert_eq!(
+            days(&recurring("r/2000-01-01/P1D").upcoming(&now, 1)),
+            ["2026-11-11"],
+            "far from its first date"
+        );
+        assert!(recurring("R/1990-04-12/P1Y").is_once_a_year() && !olympics.is_once_a_year());
+        assert_eq!(olympics.since(), Some(jiff::civil::date(2028, 7, 14)));
+    }
+
+    /// What isn't a repeat says what is — and a repeat is no to-do.
+    #[test]
+    fn what_isn_t_a_repeat_says_what_is() {
+        let cases = [
+            ("R5/2026-01-01/P1M", "count of repeats"),
+            ("R/2026-13-01/P1M", "isn't a date"),
+            ("R/2026-01-01/1M", "can't read the period"),
+            ("R/2026-01-01/PT12H", "can't read the period"),
+            ("R/2026-01-01/P0D", "can't read the period"),
+            ("R/2026-01-01", "can't read the repeat"),
+            ("R/2026-01-01T18:00/P1W 09:00", "has a time already"),
+        ];
+        for (written, said) in cases {
+            let why = Timing::parse(written, true).unwrap_err();
+            assert!(why.contains(said), "{written}: {why}");
+        }
+        assert!(Timing::parse("R/2026-01-01/P1M", false).unwrap_err().contains("repeats"));
     }
 
     /// A round recorded for one date handles it and every one before it.

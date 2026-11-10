@@ -1,4 +1,4 @@
-# terminalert reminders file — the format reference; every field appears once, at its default.
+# A terminalert topic file — the format reference; every field appears once, at its default.
 
 #### SYNTAX ####
 # * One file per topic, named for it: `bills.toml` reminds as "bills"
@@ -14,7 +14,7 @@
 recurring = false   # (default) optional: true = reminders repeat, each by its timing (birthdays, bills)
                     #   false = a to-do list: a reminder marked done is put away
 notice = "1 day"    # (default) optional: how long ahead of its date a reminder starts reminding
-                    #   e.g. "3 days", "2 weeks", "12 hours"
+                    #   e.g. "3 days", "2 weeks", "12 hours" — never before its previous date is over
 sticky = false      # (default) optional: true = a reminder keeps reminding after its date, until you mark it (bills, deadlines)
                     #   false = it stops once its date has passed (birthdays, appointments)
 urgency = 3         # (default) optional: reminders are ordered by it
@@ -25,7 +25,7 @@ urgency = 3         # (default) optional: reminders are ordered by it
 
 #   Timing     when the reminder is due (below)
 #   Reminder   what to remind of — each one once per file
-#   # note     (optional) anything more — a second deadline, a word to yourself; shown with the reminder
+#   # note     (optional) anything more — a second deadline, a word to yourself; shown in its alert
 
 # Timings — MONTH BEFORE DAY:
 #   2026-11-20          once, on November 20th, 2026 (in a recurring file: every November 20th, since 2026)
@@ -33,18 +33,25 @@ urgency = 3         # (default) optional: reminders are ordered by it
 #   daily               every day
 #   mon                 every Monday
 #   mon,thu             every Monday and Thursday
+#   20th                every month, on the 20th (1st, 2nd, 3rd,... 31st; a month without that day is skipped)
 #   last                every month's last day
 #   -                   none: a chore, pending until done
-# * A time may follow, after one space, 24-hour: "2026-11-20 10:30", "mon 18:00"
+# * Every few weeks, months or years — ISO 8601's repeat: R/<first date>/<period>, in W, M, Y or D
+#   R/2026-11-09/P2W    every 2 weeks from November 9th, 2026
+#   R/2026-12-01/P6M    every 6 months from December 1st, 2026
+#   R/2028-07-14/P4Y    every 4 years from July 14th, 2028
 # * Anything else is cron's — minute hour day-of-month month weekday, as a crontab line starts:
-#   * * 1 * *           the 1st of every month (`*`: every; `* *` for the time: all day)
+#   * * 1 * *           the 1st of every month, as `1st` says it (`*`: every; `* *` for the time: all day)
 #   30 9 1 * *          the 1st of every month, at 09:30
 #   * * 9 */2 *         the 9th of every 2nd month, from January: Jan, Mar, May...
 #   * * 9 2-12/2 *      the 9th of every 2nd month, from February: Feb, Apr, Jun...
 #   * * 15 1,4,7,10 *   the 15th of January, April, July and October
 #   * * * * mon-fri     every weekday
 #   (a day-of-month AND a weekday: a day matching EITHER one — cron's own rule)
+# * A date, a short form or a repeat may carry a time, after one space, 24-hour: "2026-11-20 10:30", "20th 09:00"
 # * Recurring files take repeating timings; to-do files take full dates, or `-`
+# * In a yearly file — recurring, not sticky, every timing one day a year, none still ahead — a date written
+#   with its year has its alert count the years, up to that date: "Dana (36 years)"
 
 pending = '''
 # Timing          Reminder

@@ -16,6 +16,9 @@ pub const NO_TIMING: &str = "-";
 pub const DAILY: &str = "daily";
 /// The short form for every month's last day.
 pub const LAST: &str = "last";
+/// The endings that make a day of the month a short form for every month: `1st`, `2nd`, `3rd`,
+/// `20th`.
+pub const ORDINAL_SUFFIXES: [&str; 4] = ["st", "nd", "rd", "th"];
 /// The weekdays as a timing writes them — cron's names, Sunday first, as cron numbers them
 /// from 0 — and as the output spells them.
 pub const WEEKDAYS: [(&str, &str); 7] = [

@@ -340,6 +340,38 @@ pub fn describe(timing: &Timing) -> String {
             format!("once, on {}{time}", long_date(*date))
         }
         Timing::Repeating(repeat) => repeating(repeat),
+        Timing::Interval(interval) => {
+            let time = interval
+                .time()
+                .map(|time| format!(", at {}", time.strftime("%H:%M")))
+                .unwrap_or_default();
+            let period = period_words(interval.period());
+            format!("every {period} from {}{time}", long_date(interval.start()))
+        }
+    }
+}
+
+/// A repeat's period in words: "4 years", "2 weeks" — "month", not "1 month", for one unit once,
+/// so it reads "every month".
+fn period_words(period: jiff::Span) -> String {
+    let units = [
+        (i64::from(period.get_years()), "year"),
+        (i64::from(period.get_months()), "month"),
+        (i64::from(period.get_weeks()), "week"),
+        (i64::from(period.get_days()), "day"),
+    ];
+    let parts: Vec<(i64, &str)> = units.into_iter().filter(|(count, _)| *count != 0).collect();
+    match parts.as_slice() {
+        [(1, unit)] => (*unit).to_owned(),
+        _ => {
+            let parts: Vec<String> = parts
+                .iter()
+                .map(|(count, unit)| {
+                    format!("{count} {unit}{}", if *count == 1 { "" } else { "s" })
+                })
+                .collect();
+            list(&parts)
+        }
     }
 }
 
@@ -490,6 +522,17 @@ mod tests {
             "every year on the 12th of April, since Thursday 12 April 1990"
         );
         assert_eq!(words("daily"), "every day");
+        assert_eq!(words("20th"), "the 20th of every month");
+        assert_eq!(words("R/2028-07-14/P4Y"), "every 4 years from Friday 14 July 2028");
+        assert_eq!(
+            words("R/2026-11-09/P2W 18:00"),
+            "every 2 weeks from Monday 9 November 2026, at 18:00"
+        );
+        assert_eq!(words("R/2026-01-31/P1M"), "every month from Saturday 31 January 2026");
+        assert_eq!(
+            words("R/2026-01-01/P1Y6M"),
+            "every 1 year and 6 months from Thursday 1 January 2026"
+        );
         assert_eq!(words("mon,thu 18:00"), "every Monday and Thursday, at 18:00");
         assert_eq!(
             words("* * * * mon-fri"),
