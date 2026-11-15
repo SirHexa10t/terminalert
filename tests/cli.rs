@@ -76,16 +76,17 @@ fn full_date(days: i64) -> String {
     jiff::Zoned::now().date().checked_add(jiff::Span::new().days(days)).unwrap().to_string()
 }
 
-/// Nothing due prints nothing; what is due prints as alerts — a listed reminder as a sentence, the
-/// chores as a count.
+/// What is due prints as alerts — a listed reminder as a sentence, the chores as a count. With
+/// nothing due, a shell's start (`--quiet`) hears nothing, and anyone asking hears so.
 #[test]
 fn show_says_what_is_due_and_nothing_else() {
     let folder = Folder::new("show");
-    let quiet = folder.run(&["show"]);
+    let quiet = folder.run(&["show", "--quiet"]);
     assert_eq!(
         (stdout(&quiet), stderr(&quiet), quiet.status.code()),
         (String::new(), String::new(), Some(0))
     );
+    assert_eq!(stdout(&folder.run(&["show"])), "Nothing due: no reminder has a date.\n");
     folder.write(
         "birthday.toml",
         &format!(
@@ -173,10 +174,7 @@ fn a_round_is_marked_and_the_reminder_stays() {
         month_day(-3)
     );
     folder.write("bills.toml", &text);
-    assert!(
-        stdout(&folder.run(&["list"])).contains("overdue since"),
-        "pending from its latest date"
-    );
+    assert!(stdout(&folder.run(&["show"])).contains("(1 overdue)"), "pending from its latest date");
     let marked = folder.run(&["mark", "bills", "Insurance", "--skipped"]);
     assert!(
         stdout(&marked).starts_with("Marked bills:Insurance skipped — the round of "),
@@ -184,7 +182,11 @@ fn a_round_is_marked_and_the_reminder_stays() {
         stdout(&marked)
     );
     assert_eq!(folder.read("bills.toml"), text);
-    assert_eq!(stdout(&folder.run(&["list"])), "Nothing pending.\n");
+    assert_eq!(
+        stdout(&folder.run(&["show"])),
+        "Nothing due within 1 day.\n",
+        "the default notice's"
+    );
 }
 
 /// Picking needs a terminal; without one, it says what to do instead.

@@ -35,8 +35,6 @@ pub struct Cli {
 pub enum Command {
     /// Print what is due: the reminders coming up and due today, and how many are pending.
     Show(ShowArgs),
-    /// List in full the pending reminders that `show` only counts.
-    List(TopicsArgs),
     /// Mark reminders done or skipped: picked in a form, or named.
     Mark(MarkArgs),
     /// Undo a mark: picked in a form, or named.
@@ -65,11 +63,15 @@ impl Folder {
 /// What `show` takes.
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShowArgs {
+    /// Say nothing when nothing is due — as a shell's start wants it. Asked without it, `show`
+    /// says how far ahead it looked.
+    #[arg(long)]
+    pub quiet: bool,
     #[command(flatten)]
     pub folder: Folder,
 }
 
-/// What `list` and `schedule` take.
+/// What `schedule` takes.
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct TopicsArgs {
     /// Only these topics — a file's name without `.toml`; all of them by default.
@@ -131,7 +133,7 @@ impl Cli {
     /// Does what the command line says; returns the exit status.
     pub fn run(self) -> u8 {
         match self.command {
-            None => Command::Show(ShowArgs { folder: self.folder }).run(),
+            None => Command::Show(ShowArgs { quiet: false, folder: self.folder }).run(),
             Some(command) if self.folder == Folder::default() => command.run(),
             Some(_) => {
                 eprintln!(
@@ -148,8 +150,7 @@ impl Command {
     pub fn run(self) -> u8 {
         let now = Zoned::now();
         let exit = match self {
-            Command::Show(args) => show(&args.folder, &now),
-            Command::List(args) => list(&args, &now),
+            Command::Show(args) => show(&args, &now),
             Command::Mark(args) => mark(&args, &now),
             Command::Undo(args) => undo(&args),
             Command::Schedule(args) => schedule(&args, &now),
@@ -178,25 +179,16 @@ fn shelf(folder: &Folder, only: &[String]) -> Result<Vec<(Topic, Record)>> {
         .collect())
 }
 
-fn show(folder: &Folder, now: &Zoned) -> Exit {
-    let shelf = match shelf(folder, &[]) {
-        Ok(shelf) => shelf,
-        Err(err) => return fatal(&err),
-    };
-    print!("{}", render::alerts(&due::due(&shelf, now), now, colors()));
-    report_briefly(&shelf)
-}
-
-fn list(args: &TopicsArgs, now: &Zoned) -> Exit {
-    let shelf = match shelf(&args.folder, &args.topics) {
+fn show(args: &ShowArgs, now: &Zoned) -> Exit {
+    let shelf = match shelf(&args.folder, &[]) {
         Ok(shelf) => shelf,
         Err(err) => return fatal(&err),
     };
     let due = due::due(&shelf, now);
-    if due.counted.is_empty() {
-        println!("Nothing pending.");
+    if due.is_empty() && !args.quiet {
+        println!("{}", render::nothing_due(&shelf));
     }
-    print!("{}", render::counted_in_full(&due, now, colors()));
+    print!("{}", render::alerts(&due, now, colors()));
     report_briefly(&shelf)
 }
 

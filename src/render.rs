@@ -194,37 +194,6 @@ fn days_until(at: &Occurrence, now: &Zoned) -> i32 {
     now.date().until(at.start.date()).map(|span| span.get_days()).unwrap_or(0)
 }
 
-/// The counted reminders in full, topic by topic: what the alerts only count.
-pub fn counted_in_full(due: &Due, now: &Zoned, colors: Colors) -> String {
-    let mut out = String::new();
-    for count in &due.counted {
-        let overdue = count.overdue();
-        let overdue = if overdue > 0 { format!(", {overdue} overdue") } else { String::new() };
-        writeln!(out, "{} — {} pending{overdue}", count.topic.name, count.alerts.len()).unwrap();
-        let has_notes = count.alerts.iter().any(|alert| alert.reminder.note.is_some());
-        let rows: Vec<Row> = count
-            .alerts
-            .iter()
-            .map(|alert| {
-                let mut cells = vec![format!("  {}", table_when(&alert.state, now)), what(alert)];
-                if has_notes {
-                    cells.push(
-                        alert
-                            .reminder
-                            .note
-                            .as_ref()
-                            .map(|note| format!("# {note}"))
-                            .unwrap_or_default(),
-                    );
-                }
-                Row { cells, state: alert.state.clone() }
-            })
-            .collect();
-        out += &table(&rows, colors);
-    }
-    out
-}
-
 /// A topic's schedule: its settings, each reminder's timing in words with its next dates, and
 /// every problem in its file.
 pub fn schedule(topic: &Topic, record: &Record, now: &Zoned) -> String {
@@ -236,10 +205,7 @@ pub fn schedule(topic: &Topic, record: &Record, now: &Zoned) -> String {
         topic.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
         if settings.recurring { "recurring" } else { "a to-do list" },
         if settings.sticky { "sticky" } else { "not sticky" },
-        SpanPrinter::new()
-            .designator(Designator::Verbose)
-            .spacing(Spacing::BetweenUnitsAndDesignators)
-            .span_to_string(&settings.notice),
+        notice_words(settings.notice),
         settings.urgency.level(),
         settings.urgency.word()
     )
@@ -265,6 +231,45 @@ pub fn schedule(topic: &Topic, record: &Record, now: &Zoned) -> String {
         writeln!(out, "  {problem}").unwrap();
     }
     out
+}
+
+/// What `show` says, asked, when nothing is due: how far ahead it looked — each topic's notice,
+/// the defaults' where a file sets none, so a change to either changes the words: "Nothing due
+/// within 1 week." Where the notices differ, each is named with its topics.
+pub fn nothing_due(shelf: &[(Topic, Record)]) -> String {
+    let mut notices: Vec<(String, Vec<&str>)> = Vec::new();
+    let dated = |topic: &Topic| {
+        topic.reminders.iter().any(|reminder| !matches!(reminder.timing, Timing::None))
+    };
+    for (topic, _) in shelf.iter().filter(|(topic, _)| dated(topic)) {
+        let notice = notice_words(topic.settings.notice);
+        match notices.iter_mut().find(|(words, _)| *words == notice) {
+            Some((_, topics)) => topics.push(&topic.name),
+            None => notices.push((notice, vec![&topic.name])),
+        }
+    }
+    match notices.as_slice() {
+        [] => "Nothing due: no reminder has a date.".to_owned(),
+        [(notice, _)] => format!("Nothing due within {notice}."),
+        many => {
+            let each: Vec<String> = many
+                .iter()
+                .map(|(notice, topics)| format!("{notice} ({})", topics.join(", ")))
+                .collect();
+            format!("Nothing due within {}.", list(&each))
+        }
+    }
+}
+
+/// A notice in words: "1 week", "5 days" — "0 days" for none, which a span would call 0 seconds.
+fn notice_words(notice: jiff::Span) -> String {
+    if notice.is_zero() {
+        return "0 days".to_owned();
+    }
+    SpanPrinter::new()
+        .designator(Designator::Verbose)
+        .spacing(Spacing::BetweenUnitsAndDesignators)
+        .span_to_string(&notice)
 }
 
 /// A topic's problems, briefly — its first, and how many more: a line where the reminders are
@@ -324,7 +329,10 @@ fn marked_words(marked: &str) -> String {
 
 /// A recorded round's key in words: "Sun 1 Nov 2026", "Mon 9 Nov 2026 at 18:00".
 fn key_words(key: &str) -> String {
-    if let Ok(at) = key.parse::<jiff::civil::DateTime>() {
+    // A whole day's key is its date alone, which a date and time would also read — as midnight.
+    if key.contains('T')
+        && let Ok(at) = key.parse::<jiff::civil::DateTime>()
+    {
         return format!("{} at {}", short_date(at.date()), at.strftime("%H:%M"));
     }
     key.parse::<Date>().map(short_date).unwrap_or_else(|_| key.to_owned())
@@ -619,6 +627,63 @@ mod tests {
             "Upcoming in 5 days: birthday:Noa\n",
             "no year written: none counted"
         );
+    }
+
+    /// A mark says which round it was for: a whole day's by its date alone, a timed one with its
+    /// time.
+    #[test]
+    fn a_mark_names_its_round() {
+        let entry = |due: &str| Entry {
+            reminder: "Rent".into(),
+            marked: "2026-11-02T10:15:00+00:00[UTC]".into(),
+            how: crate::done::How::Done,
+            due: Some(due.into()),
+            row: None,
+        };
+        assert_eq!(
+            marked("bills", &entry("2026-11-01")),
+            "Marked bills:Rent done — the round of Sun 1 Nov 2026."
+        );
+        assert_eq!(
+            marked("bills", &entry("2026-11-01T09:30")),
+            "Marked bills:Rent done — the round of Sun 1 Nov 2026 at 09:30."
+        );
+    }
+
+    /// Nothing due says how far ahead it looked: the one notice of every topic with a date, or each
+    /// notice with its topics; a topic of chores only, having no dates, isn't named.
+    #[test]
+    fn nothing_due_says_how_far_ahead_it_looked() {
+        let shelf = |topics: &[(&str, &str)]| -> Vec<(Topic, Record)> {
+            topics
+                .iter()
+                .map(|(name, text)| {
+                    let topic =
+                        Topic::parse(Path::new(&format!("/r/{name}.toml")), text.to_string());
+                    let record = Record::of(&topic.path);
+                    (topic, record)
+                })
+                .collect()
+        };
+        let birthday = (
+            "birthday",
+            "recurring = true\nnotice = \"1 week\"\npending = '''\n04-12  Dana\n'''\n",
+        );
+        let bills =
+            ("bills", "recurring = true\nnotice = \"5 days\"\npending = '''\n1st  Rent\n'''\n");
+        let events =
+            ("events", "recurring = true\nnotice = \"1 week\"\npending = '''\n12-31  Party\n'''\n");
+        let chores = ("housefix", "pending = '''\n-  Fix the door\n'''\n");
+        let routine =
+            ("routine", "recurring = true\nnotice = \"0 days\"\npending = '''\nmon  Trash\n'''\n");
+        assert_eq!(nothing_due(&shelf(&[birthday, chores])), "Nothing due within 1 week.");
+        assert_eq!(
+            nothing_due(&shelf(&[birthday, bills, events])),
+            "Nothing due within 1 week (birthday, events) and 5 days (bills)."
+        );
+        assert_eq!(nothing_due(&shelf(&[routine])), "Nothing due within 0 days.");
+        assert_eq!(nothing_due(&shelf(&[chores])), "Nothing due: no reminder has a date.");
+        assert_eq!(nothing_due(&[]), "Nothing due: no reminder has a date.");
     }
 
     /// Coloured, the state's colour wraps its words — and nothing else changes.

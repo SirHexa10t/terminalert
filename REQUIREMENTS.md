@@ -91,13 +91,17 @@ before: subject, Task, Deadline — the `.done` files still read entries written
     warning for outdated user files is: at the very end, in a terminal's first shell. The alerts
     print before that warning, which stays the last thing before the prompt (bashrs's
     `conf/greeting.rs`). Nothing of the reminders is kept in bashrs. The same command runs on
-    demand, and keyboard shortcuts are to come: to view, edit, remove, and to expand the counts
-    (requirement 11).
+    demand, and then says so when nothing is due — "Nothing due within 1 week.", the topics'
+    notices read from their settings, so a changed default changes the words; at a shell's start
+    it passes `--quiet` and says nothing (decided 2026-11-12). Keys, in bashrs (decided
+    2026-11-12): ALT+R the schedule (`remind_schedule`), and ALT+W a numbered menu choosing
+    bashrs's settings or marking the reminders (`remind_mark`). `list`, which spelled out the
+    counted reminders, is gone: the schedule shows every reminder.
 11. **How alerts read**:
     - **Sticky reminders are counted**, per file — chores always, and a sticky reminder with a
       timing from its notice on — and a count says how many of them are overdue, in a colour of
       its own: "You have 2 bills (1 overdue), 5 housefix and 3 organizing reminders pending" (from
-      `bills.toml`, `housefix.toml`, `organizing.toml`). A keyboard shortcut lists them in full.
+      `bills.toml`, `housefix.toml`, `organizing.toml`). The schedule shows them in full.
     - **The rest are listed**: one as a sentence — "Upcoming in 1 day: birthday:Dana" (from
       `birthday.toml`); several as a table, with headers.
     - **Notes show** with a listed reminder — not in a count.
@@ -207,8 +211,8 @@ You have 2 bills (1 overdue), 5 housefix and 3 organizing reminders pending.
 ## Open questions
 
 1. **Command names** — the working ones, until the system has been used: `terminalert` (alone,
-   `show`), `list`, `mark`, `undo`, `schedule`; in bashrs, `remind` and `remind_list`,
-   `remind_mark`, `remind_undo`, `remind_schedule`.
+   `show`), `mark`, `undo`, `schedule`; in bashrs, `remind`, `remind_mark`, `remind_undo`,
+   `remind_schedule`.
 2. **The alerts' look** — where urgency's word shows (a column, a heading per level…), which way
    the order runs, the colours, the keys. The count's sentence says "reminders pending" since the
    rename (it said "tasks pending" before).
@@ -257,7 +261,12 @@ Proposed with the plan and not objected to, these are in the code:
 6. **Done — the words** (2026-11-10): topic, Reminder, Timing, through the code, its messages and
    names, the template and the examples.
 7. **Done — the years since a date** (2026-11-10): requirement 17.
-8. **Next, with the developer**: the alerts' look and the keys.
+8. **Done — the keys and the README** (2026-11-12): ALT+R and ALT+W's menu in bashrs
+   (requirement 10); `README.md`, short, pointing at `examples/` and `template.toml`; `list`
+   dropped; "Nothing due within …" when asked, `--quiet` at a shell's start.
+9. **Next, with the developer**: the schedule grouped by when reminders come — today, 3 days,
+   1 week, 1 month, 3 months, 1 year, then the rest — each group by urgency, then by date; and
+   the alerts' look.
 
 ### Where to change what
 
