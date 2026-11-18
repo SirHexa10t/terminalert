@@ -7,7 +7,7 @@
 //! status as a plain number. The commands' names are working names — each is its variant here.
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use jiff::Zoned;
@@ -42,6 +42,9 @@ pub enum Command {
     /// Spell out each topic's schedule: every timing in words with its next dates, and every
     /// problem in its file.
     Schedule(TopicsArgs),
+    /// Open a topic's file in your editor: picked from a menu, or named — or a new topic, made
+    /// from the template. Its problems are told once the editor closes.
+    Edit(EditArgs),
 }
 
 /// Where the reminder files are.
@@ -108,6 +111,15 @@ pub struct UndoArgs {
     pub folder: Folder,
 }
 
+/// What `edit` takes.
+#[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditArgs {
+    /// The topic — a file's name without `.toml`. Named, there's no menu.
+    pub topic: Option<String>,
+    #[command(flatten)]
+    pub folder: Folder,
+}
+
 /// What a run's exit status says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exit {
@@ -154,6 +166,7 @@ impl Command {
             Command::Mark(args) => mark(&args, &now),
             Command::Undo(args) => undo(&args),
             Command::Schedule(args) => schedule(&args, &now),
+            Command::Edit(args) => edit(&args),
         };
         exit.code()
     }
@@ -283,6 +296,34 @@ fn undo(args: &UndoArgs) -> Exit {
     exit
 }
 
+fn edit(args: &EditArgs) -> Exit {
+    let dir = match args.folder.path() {
+        Ok(dir) => dir,
+        Err(err) => return fatal(&err),
+    };
+    let picked = match &args.topic {
+        Some(name) => folder::topic_file(&dir, name).map(Some),
+        None => pick_topic(&dir),
+    };
+    let path = match picked {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            eprintln!("Nothing opened.");
+            return Exit::Clean;
+        }
+        Err(err) => return fatal(&err),
+    };
+    let topic = match open_in_editor(&path).and_then(|()| Topic::read(&path)) {
+        Ok(topic) => topic,
+        Err(err) => return fatal(&err),
+    };
+    let problems = render::problems(&topic);
+    for line in &problems {
+        eprintln!("{line}");
+    }
+    if problems.is_empty() { Exit::Clean } else { Exit::Problems }
+}
+
 /// What to mark, and how.
 struct Picked<'a> {
     reminders: Vec<(&'a Topic, String)>,
@@ -297,6 +338,28 @@ fn pick_reminders<'a>(
     given: Picked<'a>,
     now: &Zoned,
 ) -> Result<Option<Picked<'a>>> {
+    let mut form = marking_form(shelf, given.how, now);
+    if !run_form(&mut form, NAME_THE_REMINDER)? {
+        return Ok(None);
+    }
+    let how = match form.chosen(HOW) {
+        Some(chosen) if chosen == How::Skipped.word() => How::Skipped,
+        Some(_) => How::Done,
+        None => given.how,
+    };
+    let for_good = given.for_good || form.checked(RECURRING).contains(&FOR_GOOD);
+    let reminders = shelf
+        .iter()
+        .flat_map(|(topic, _)| {
+            form.checked(&group(topic)).into_iter().map(move |what| (topic, what.to_owned()))
+        })
+        .collect();
+    Ok(Some(Picked { reminders, how, for_good }))
+}
+
+/// The marking form: every reminder of the topics, ticked by choice, each with how it stands now —
+/// then how to mark them, opening on `how` (done, unless asked to skip), and for good.
+fn marking_form(shelf: &[(Topic, Record)], how: How, now: &Zoned) -> terminal_choice::Form {
     let mut form = terminal_choice::Form::new()
         .title("Mark reminders")
         .comment("Tick what to mark, choose how, then Submit — Esc leaves everything as it is.");
@@ -315,25 +378,13 @@ fn pick_reminders<'a>(
             form = form.choices(group(topic), choices);
         }
     }
-    form = form
-        .radio(HOW, &[How::Done.word(), How::Skipped.word()])
-        .checkboxes(RECURRING, &[FOR_GOOD]);
-    if !run_form(&mut form)? {
-        return Ok(None);
+    let hows = [How::Done, How::Skipped];
+    form = form.radio(HOW, &hows.map(How::word));
+    // The builder opens a radio group with nothing chosen; its `chosen` is public for setting.
+    if let Some(terminal_choice::Item::Radio { chosen, .. }) = form.items.last_mut() {
+        *chosen = hows.iter().position(|each| *each == how);
     }
-    let how = match form.chosen(HOW) {
-        Some(chosen) if chosen == How::Skipped.word() => How::Skipped,
-        Some(_) => How::Done,
-        None => given.how,
-    };
-    let for_good = given.for_good || form.checked(RECURRING).contains(&FOR_GOOD);
-    let reminders = shelf
-        .iter()
-        .flat_map(|(topic, _)| {
-            form.checked(&group(topic)).into_iter().map(move |what| (topic, what.to_owned()))
-        })
-        .collect();
-    Ok(Some(Picked { reminders, how, for_good }))
+    form.checkboxes(RECURRING, &[FOR_GOOD])
 }
 
 /// The marks to undo, picked in a form — `None` when it's left without submitting.
@@ -348,7 +399,7 @@ fn pick_marks(shelf: &[(Topic, Record)]) -> Result<Option<Vec<(&Topic, Entry)>>>
             form = form.checkboxes(group(topic), &labels);
         }
     }
-    if !run_form(&mut form)? {
+    if !run_form(&mut form, NAME_THE_REMINDER)? {
         return Ok(None);
     }
     let picked = shelf
@@ -367,7 +418,7 @@ fn pick_marks(shelf: &[(Topic, Record)]) -> Result<Option<Vec<(&Topic, Entry)>>>
 
 /// A form's group for `topic`: its file's name, which no other group can have.
 fn group(topic: &Topic) -> String {
-    topic.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+    topic.file_name()
 }
 
 /// The marking form's other groups.
@@ -375,13 +426,135 @@ const HOW: &str = "Mark as";
 const RECURRING: &str = "Recurring reminders";
 const FOR_GOOD: &str = "for good: out of their files";
 
-/// Put `form` on the terminal; whether it was submitted.
-fn run_form(form: &mut terminal_choice::Form) -> Result<bool> {
-    if !std::io::stdin().is_terminal() {
-        return Err(Error::NeedsTerminal);
+/// The topic's file to open, picked by its number — or a new topic's, at 0, named and made from
+/// the template; `None` when it's left without one.
+fn pick_topic(dir: &Path) -> Result<Option<PathBuf>> {
+    let files = folder::topic_files(dir)?;
+    let mut menu = files
+        .iter()
+        .fold(terminal_choice::Menu::new(WHICH_TOPIC).zeroth(NEW_TOPIC), |menu, file| {
+            menu.pick(file.file_name().unwrap_or_default().to_string_lossy())
+        });
+    // The zeroth pick is the new topic; each file's number is its index, from 1.
+    let Some(at) = run_menu(&mut menu, NAME_THE_TOPIC)? else {
+        return Ok(None);
+    };
+    if let Some(file) = at.checked_sub(1).and_then(|at| files.get(at)) {
+        return Ok(Some(file.clone()));
     }
-    let outcome = terminal_choice::run(form).map_err(|source| Error::Form { source })?;
+    let Some(name) = ask_new_name(dir)? else {
+        return Ok(None);
+    };
+    let path = folder::new_topic(dir, &name)?;
+    println!("{}", render::made(&path));
+    Ok(Some(path))
+}
+
+/// A new topic's name, typed in a form that warns, as it is typed, of a name that can't be one —
+/// and comes back while one is submitted; `None` when it's left without one.
+fn ask_new_name(dir: &Path) -> Result<Option<String>> {
+    let mut form = terminal_choice::Form::new()
+        .title("A new topic")
+        .comment("Its name is its file's: `car` makes car.toml. Type it, then Submit — Esc makes nothing.")
+        .text(NAME, "");
+    let typed = |form: &terminal_choice::Form| {
+        folder::topic_name(form.text_value(NAME).unwrap_or_default()).to_owned()
+    };
+    let mut submitted = false;
+    loop {
+        // An empty name isn't warned of until it is submitted: not before a key is pressed.
+        let warn =
+            |form: &mut terminal_choice::Form| match folder::check_new_name(dir, &typed(form)) {
+                Err(Error::NoName) if !submitted => Vec::new(),
+                Err(err) => vec![err.to_string()],
+                Ok(()) => Vec::new(),
+            };
+        if !run_form_warning(&mut form, NAME_THE_TOPIC, warn)? {
+            return Ok(None);
+        }
+        let name = typed(&form);
+        if folder::check_new_name(dir, &name).is_ok() {
+            return Ok(Some(name));
+        }
+        submitted = true;
+    }
+}
+
+/// The editing menu's and form's words.
+const WHICH_TOPIC: &str = "Which topic's file to open?";
+const NEW_TOPIC: &str = "[NEW] from template";
+const NAME: &str = "Name";
+
+/// What to name instead of picking, said when there's no terminal to pick in.
+const NAME_THE_REMINDER: &str = "the TOPIC and the REMINDER";
+const NAME_THE_TOPIC: &str = "the TOPIC";
+
+/// Put `form` on the terminal; whether it was submitted.
+fn run_form(form: &mut terminal_choice::Form, instead: &'static str) -> Result<bool> {
+    run_form_warning(form, instead, |_| Vec::new())
+}
+
+/// [`run_form`], with a line of warning under the form for each that `warn` says — as the form
+/// stands, at each key.
+fn run_form_warning(
+    form: &mut terminal_choice::Form,
+    instead: &'static str,
+    warn: impl FnMut(&mut terminal_choice::Form) -> Vec<String>,
+) -> Result<bool> {
+    needs_terminal(instead)?;
+    let outcome =
+        terminal_choice::run_with_warnings(form, warn).map_err(|source| Error::Form { source })?;
     Ok(outcome == terminal_choice::Outcome::Submitted)
+}
+
+/// Put `menu` on the terminal; what was picked — `None` when it's left without picking.
+fn run_menu(menu: &mut terminal_choice::Menu, instead: &'static str) -> Result<Option<usize>> {
+    needs_terminal(instead)?;
+    match terminal_choice::run_menu(menu).map_err(|source| Error::Form { source })? {
+        terminal_choice::Chosen::Picked(at) => Ok(Some(at)),
+        terminal_choice::Chosen::Cancelled => Ok(None),
+    }
+}
+
+/// Picking needs a terminal; without one, the error says what to name `instead`.
+fn needs_terminal(instead: &'static str) -> Result<()> {
+    if std::io::stdin().is_terminal() {
+        Ok(())
+    } else {
+        Err(Error::NeedsTerminal { what: instead })
+    }
+}
+
+/// Open `path` for editing, and wait: in `$EDITOR`, right here in the terminal — else in the
+/// desktop's opener, `xdg-open` — as bashrs opens its own settings' file.
+///
+/// `$EDITOR` goes through the shell, as git runs it, so it may carry the editor's flags
+/// (`code --wait`, `emacsclient -t`) — which only its writer knows; the file is handed over as
+/// `$1`, one argument whatever it holds.
+fn open_in_editor(path: &Path) -> Result<()> {
+    let editor = std::env::var("EDITOR").ok();
+    let editor = editor.as_deref().map(str::trim).filter(|editor| !editor.is_empty());
+    let mut command = match editor {
+        Some(editor) => {
+            let mut shell = std::process::Command::new("sh");
+            shell.arg("-c").arg(format!("{editor} \"$1\"")).arg("sh");
+            shell
+        }
+        None => std::process::Command::new("xdg-open"),
+    };
+    let program = editor.unwrap_or("xdg-open");
+    let status = command
+        .arg(path)
+        .status()
+        .map_err(|source| Error::Editor { program: program.to_owned(), source })?;
+    if !status.success() {
+        return Err(Error::EditorFailed {
+            program: program.to_owned(),
+            path: path.to_owned(),
+            status,
+        });
+    }
+    Ok(())
 }
 
 /// Each topic's problems, a line each, where the reminders print.
@@ -410,4 +583,29 @@ fn colors() -> Colors {
 fn fatal(err: &Error) -> Exit {
     eprintln!("error: {err}");
     Exit::CouldNotRun
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// The marking form opens on how a mark would go: done — or skipped, when asked to skip.
+    #[test]
+    fn the_marking_form_opens_on_done() {
+        let topic = Topic::parse(
+            Path::new("/r/housefix.toml"),
+            "pending = '''\n-  Fix the door\n'''\n".into(),
+        );
+        let record = Record::of(&topic.path);
+        let shelf = [(topic, record)];
+        let now = Zoned::now();
+        assert_eq!(marking_form(&shelf, How::Done, &now).chosen(HOW), Some(How::Done.word()));
+        assert_eq!(marking_form(&shelf, How::Skipped, &now).chosen(HOW), Some(How::Skipped.word()));
+        assert!(
+            marking_form(&shelf, How::Done, &now).checked(RECURRING).is_empty(),
+            "never for good, unasked"
+        );
+    }
 }

@@ -1,0 +1,12 @@
+# {file} — a topic of reminders: settings on top, then one reminder a line.
+# Each setting shows its default; remove its `#` to set it.
+
+# recurring = false   # true: reminders repeat, each by its timing
+# notice = "1 day"    # how long ahead of its date a reminder starts
+# sticky = false      # true: keeps reminding after its date, until marked
+# urgency = 3         # 1 whenever, 2 can-wait, 3 soon, 4 pressing, 5 ASAP
+
+# Timings: 2026-11-20, 04-12, daily, mon,thu, 20th, last, R/2026-11-09/P2W, cron, - (none)
+pending = '''
+# Timing    Reminder
+'''

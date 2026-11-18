@@ -2,6 +2,7 @@
 //! words — its wording and its look, in one place. A first look, to be designed with use.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use jiff::Zoned;
 use jiff::civil::Date;
@@ -67,23 +68,31 @@ pub fn alerts(due: &Due, now: &Zoned, colors: Colors) -> String {
         }
     }
     if !due.counted.is_empty() {
-        writeln!(out, "You have {} reminders pending.", counts(&due.counted, colors)).unwrap();
+        writeln!(out, "You have {}.", counts(&due.counted, colors)).unwrap();
     }
     out
 }
 
-/// "2 bills (1 overdue), 5 housefix and 3 organizing".
+/// "1 pending reminder for bills"; "2 pending reminders for bills (1 overdue), 5 for housefix and
+/// 3 for organizing" — the noun said once, agreeing with the first count.
 fn counts(counted: &[Count], colors: Colors) -> String {
     let parts: Vec<String> = counted
         .iter()
-        .map(|count| {
+        .enumerate()
+        .map(|(at, count)| {
+            let how_many = count.alerts.len();
+            let noun = match (at, how_many) {
+                (0, 1) => " pending reminder",
+                (0, _) => " pending reminders",
+                _ => "",
+            };
             let overdue = count.overdue();
             let overdue = if overdue > 0 {
                 format!(" ({})", colors.paint(OVERDUE, &format!("{overdue} overdue")))
             } else {
                 String::new()
             };
-            format!("{} {}{overdue}", count.alerts.len(), count.topic.name)
+            format!("{how_many}{noun} for {}{overdue}", count.topic.name)
         })
         .collect();
     list(&parts)
@@ -202,7 +211,7 @@ pub fn schedule(topic: &Topic, record: &Record, now: &Zoned) -> String {
     writeln!(
         out,
         "{} — {}, {}, notice {}, urgency {} ({})",
-        topic.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+        topic.file_name(),
         if settings.recurring { "recurring" } else { "a to-do list" },
         if settings.sticky { "sticky" } else { "not sticky" },
         notice_words(settings.notice),
@@ -275,8 +284,6 @@ fn notice_words(notice: jiff::Span) -> String {
 /// A topic's problems, briefly — its first, and how many more: a line where the reminders are
 /// printed, which the schedule tells in full.
 pub fn problems_briefly(topic: &Topic, record: &Record) -> Option<String> {
-    let file =
-        topic.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     if let Some(err) = record.unreadable() {
         return Some(format!("reminders: {err}"));
     }
@@ -286,7 +293,18 @@ pub fn problems_briefly(topic: &Topic, record: &Record) -> Option<String> {
         1 => " — and 1 more problem".to_owned(),
         more => format!(" — and {more} more problems"),
     };
-    Some(format!("reminders: {file}, {first}{more}"))
+    Some(format!("reminders: {}, {first}{more}", topic.file_name()))
+}
+
+/// A topic's problems in full, a line each — "bills.toml, line 4: …" — as an edit is told them.
+pub fn problems(topic: &Topic) -> Vec<String> {
+    let file = topic.file_name();
+    topic.problems.iter().map(|problem| format!("{file}, {problem}")).collect()
+}
+
+/// What making a new topic says: where its file is.
+pub fn made(path: &Path) -> String {
+    format!("Made {} from the template.", path.display())
 }
 
 /// What a mark did: "Marked bills:Rent done — the round of Sun 1 Nov 2026."
@@ -596,8 +614,14 @@ mod tests {
                 "today at 18:00  appointments  Dentist   bring the X-rays\n",
                 "in 1 day        birthday      Dana\n",
                 "\n",
-                "You have 1 bills (1 overdue) and 2 housefix reminders pending.\n",
+                "You have 1 pending reminder for bills (1 overdue) and 2 for housefix.\n",
             )
+        );
+        let chores = [topic("housefix", "pending = '''\n-  Fix the door\n-  Paint\n'''\n")];
+        assert_eq!(
+            alerts(&due::due(&chores, &now), &now, Colors::Plain),
+            "You have 2 pending reminders for housefix.\n",
+            "the noun agrees with the first count"
         );
         assert_eq!(
             alerts(&due::due(&[], &now), &now, Colors::Plain),
@@ -700,7 +724,10 @@ mod tests {
         let now = at("2026-11-06T09:00");
         let shelf = [(topic, record)];
         let colored = alerts(&due::due(&shelf, &now), &now, Colors::Ansi);
-        assert_eq!(colored, "You have 1 bills (\x1b[1;31m1 overdue\x1b[0m) reminders pending.\n");
+        assert_eq!(
+            colored,
+            "You have 1 pending reminder for bills (\x1b[1;31m1 overdue\x1b[0m).\n"
+        );
     }
 
     /// A file's problems are told briefly where the reminders print: the first, and a count.
@@ -715,6 +742,25 @@ mod tests {
             problems_briefly(&topic, &record).unwrap(),
             "reminders: bills.toml, line 1: urgency 9 isn't one: it's 1 (whenever) to 5 (ASAP) — and 1 more problem"
         );
+    }
+
+    /// After an edit, a file's problems are told in full: every one, a line each, with its file.
+    #[test]
+    fn problems_are_told_in_full_after_an_edit() {
+        let topic = Topic::parse(
+            Path::new("/r/bills.toml"),
+            "urgency = 9\npending = '''\nmon  x\n-  y\n'''\n".to_owned(),
+        );
+        let told = problems(&topic);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert_eq!(
+            told[0],
+            "bills.toml, line 1: urgency 9 isn't one: it's 1 (whenever) to 5 (ASAP)"
+        );
+        assert!(told[1].starts_with("bills.toml, line 3: "), "{told:?}");
+        let clean =
+            Topic::parse(Path::new("/r/bills.toml"), "pending = '''\n-  y\n'''\n".to_owned());
+        assert!(problems(&clean).is_empty());
     }
 
     /// Ordinals and lists read as English writes them.

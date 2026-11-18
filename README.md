@@ -13,6 +13,8 @@ coming up, what's due today, and what is still waiting to be done.
   reminders counted per topic, overdue ones marked.
 - **Mark reminders done or skipped**, in a form or by name, and undo it. Nothing is deleted: a
   finished reminder moves to its topic's `.done` file.
+- **New topics in a few lines**, every setting shown at its default; any topic's file opened in
+  your editor, its problems told once you close it.
 - **Schedules in words**, with their next dates, so you can check a file says what you meant.
 - **Years counted** for birthdays and anniversaries: `Dana (36 years)`.
 
@@ -52,6 +54,7 @@ terminalert schedule birthday           # each timing in words, with its next da
 terminalert mark                        # mark reminders done or skipped, in a form
 terminalert mark routine "Water the plants" --skipped   # or by name
 terminalert undo                        # take a mark back
+terminalert edit                        # open a topic's file in $EDITOR — or make a new one
 ```
 
 `--folder DIR` reads another folder: `terminalert schedule --folder DIR`.
@@ -65,7 +68,7 @@ today           routine  Water the plants
 today at 18:00  routine  Piano lesson
 today           routine  Pack the lunchboxes
 
-You have 2 housefix reminders pending.
+You have 2 pending reminders for housefix.
 ```
 
 A schedule, like this:
@@ -78,8 +81,9 @@ birthday.toml — recurring, not sticky, notice 1 week, urgency 3 (soon)
            next: Wed 3 Nov 2027, Fri 3 Nov 2028, Sat 3 Nov 2029
 ```
 
-bashrs carries terminalert as `remind`, `remind_mark`, `remind_undo` and `remind_schedule`, over
-`~/.bashrs/user-custom/terminalert/`, and shows what is due as a terminal opens.
+bashrs carries terminalert as `remind`, `remind_mark`, `remind_undo`, `remind_schedule` and
+`remind_edit`, over `~/.bashrs/user-custom/terminalert/`, and shows what is due as a terminal
+opens.
 
 ## License
 

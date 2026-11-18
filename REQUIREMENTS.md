@@ -100,8 +100,10 @@ before: subject, Task, Deadline — the `.done` files still read entries written
 11. **How alerts read**:
     - **Sticky reminders are counted**, per file — chores always, and a sticky reminder with a
       timing from its notice on — and a count says how many of them are overdue, in a colour of
-      its own: "You have 2 bills (1 overdue), 5 housefix and 3 organizing reminders pending" (from
-      `bills.toml`, `housefix.toml`, `organizing.toml`). The schedule shows them in full.
+      its own: "You have 2 pending reminders for bills (1 overdue), 5 for housefix and 3 for
+      organizing" (from `bills.toml`, `housefix.toml`, `organizing.toml`); "You have 1 pending
+      reminder for bills" for one — the noun said once, agreeing with the first count (the
+      developer's wording, 2026-11-16). The schedule shows them in full.
     - **The rest are listed**: one as a sentence — "Upcoming in 1 day: birthday:Dana" (from
       `birthday.toml`); several as a table, with headers.
     - **Notes show** with a listed reminder — not in a count.
@@ -137,6 +139,17 @@ before: subject, Task, Deadline — the `.done` files still read entries written
     `Upcoming in 5 days: birthday:Dana (36 years)`, and "(1 year)" for one. Counted up to its date,
     so a 30th wedding anniversary says "(30 years)" ahead of the day. A reminder without its year
     counts none; a file with a date still to come counts none at all.
+18. **Editing a topic's file** (decided 2026-11-16): a command — `edit`; in bashrs `remind_edit`,
+    and the third pick of ALT+W's menu — opens a topic's file, picked from a numbered menu of the
+    folder's topics, or named; or makes a new topic — `0) [NEW] from template`, first, its number
+    fixed however many topics there are — its name typed in a form. A new topic's file is short and
+    generic, as an example is (`new_topic.toml`): its file's name on its first line, every setting
+    of `template.toml` shown at its default but commented out — so it follows the defaults until
+    one is set, none pinned to the day it was made (the developer's choice over writing them
+    out) — a line on timings, and an empty table. The file opens in `$EDITOR` — run through the
+    shell, as git runs it, so the variable may carry the editor's flags — else `xdg-open`, as
+    bashrs's `brs_configure -e` opens its file; once the editor closes, the file's problems are
+    told. Changing the contents in a form instead is for later (*Later*).
 
 ## The cost at shell start
 
@@ -186,7 +199,7 @@ At the end of the sourcefile — the counted reminders, and one listed reminder:
 
 ```
 Upcoming in 1 day: birthday:Dana
-You have 2 bills (1 overdue), 5 housefix and 3 organizing reminders pending.
+You have 2 pending reminders for bills (1 overdue), 5 for housefix and 3 for organizing.
 ```
 
 Several listed reminders, as a table with headers:
@@ -197,7 +210,7 @@ today       appointments   Dentist    bring the X-rays
 in 1 day    birthday       Dana
 in 5 days   birthday       Grandpa
 
-You have 2 bills (1 overdue), 5 housefix and 3 organizing reminders pending.
+You have 2 pending reminders for bills (1 overdue), 5 for housefix and 3 for organizing.
 ```
 
 ### Marking reminders (command names: later)
@@ -211,11 +224,12 @@ You have 2 bills (1 overdue), 5 housefix and 3 organizing reminders pending.
 ## Open questions
 
 1. **Command names** — the working ones, until the system has been used: `terminalert` (alone,
-   `show`), `mark`, `undo`, `schedule`; in bashrs, `remind`, `remind_mark`, `remind_undo`,
-   `remind_schedule`.
+   `show`), `mark`, `undo`, `schedule`, `edit`; in bashrs, `remind`, `remind_mark`, `remind_undo`,
+   `remind_schedule`, `remind_edit` (the developer's call over `terminalert_mod`, 2026-11-16: the
+   `remind_*` family together).
 2. **The alerts' look** — where urgency's word shows (a column, a heading per level…), which way
-   the order runs, the colours, the keys. The count's sentence says "reminders pending" since the
-   rename (it said "tasks pending" before).
+   the order runs, the colours, the keys. The count's sentence reads "You have 1 pending reminder
+   for bills" since 2026-11-16 (requirement 11).
 3. **A fresh sticky file starts overdue**: written today, a sticky recurring reminder is pending
    from its latest date (requirement 8) — so the bills example, copied in as it is, reports every
    bill overdue until each is marked once. As decided; worth seeing in use.
@@ -238,6 +252,11 @@ Proposed with the plan and not objected to, these are in the code:
 - **A broken file costs one short line** at shell start; the schedule command gives the details.
 - **Marking a recurring reminder handles it through its latest date** — its one `.done` entry is
   overwritten — so missed rounds don't pile up.
+- **Editing** (2026-11-16): the menu lists the new topic at 0, then the topics' files in name
+  order; a named topic skips it, and a name with no file is an error, as `mark`'s. A new name drops a
+  typed `.toml`; while it is empty, has a `/`, starts with `.` or is taken, the form warns of it,
+  and comes back when it is submitted so. Problems are told in full, a line each, with exit
+  status 1; an editor that fails leaves the file unchecked, with exit status 2.
 
 ## Plan of the code (2026-11-06)
 
@@ -264,9 +283,11 @@ Proposed with the plan and not objected to, these are in the code:
 8. **Done — the keys and the README** (2026-11-12): ALT+R and ALT+W's menu in bashrs
    (requirement 10); `README.md`, short, pointing at `examples/` and `template.toml`; `list`
    dropped; "Nothing due within …" when asked, `--quiet` at a shell's start.
-9. **Next, with the developer**: the schedule grouped by when reminders come — today, 3 days,
-   1 week, 1 month, 3 months, 1 year, then the rest — each group by urgency, then by date; and
-   the alerts' look.
+9. **Done — editing a topic's file** (2026-11-16): requirement 18 — built with bashrs on the
+   local path, both back on git sources for the push.
+10. **Next, with the developer**: the schedule grouped by when reminders come — today, 3 days,
+    1 week, 1 month, 3 months, 1 year, then the rest — each group by urgency, then by date; and
+    the alerts' look.
 
 ### Where to change what
 
@@ -276,6 +297,8 @@ Every name is a working name, each in one place:
   `src/words.rs`;
 - a setting's key: its field in `src/settings.rs`;
 - the output's wording and look: `src/render.rs`;
+- the forms' and the menu's words: `src/cli.rs`, beside each form;
+- a new topic's file: `new_topic.toml` (a test holds it to `template.toml`'s settings);
 - a command's name: its variant in `src/cli.rs` (and its `#[name]` in bashrs's `comfy_repos.rs`).
 
 ### Found on the way (2026-11-06)
@@ -329,4 +352,10 @@ Every name is a working name, each in one place:
   six dates, or the first and six more — so it is refused until that's settled.
 - **Importing `.ics` exports** from calendar apps.
 - **Editing reminders through forms** — bashrs's backlog: "Calendaric notifications and notes
-  could go into comfygurations".
+  could go into comfygurations". The developer's design (2026-11-16): a topic's file picked or
+  made, then its contents changed in a form — through new `terminal_choice` fields: ←/→ stepping
+  a value in place (`true`/`false`; `1`–`5` for urgency), and a string field, with a file-safe
+  kind that the new topic's name then takes up too. Decided with it: one ←/→ field, stepping
+  through a list of values — booleans, a range, urgency's words alike — rather than a field kind
+  per type. Still open: what "file-safe" allows; settings first, or the reminders' rows too; and
+  writing a setting back (turning on its commented-out line in a new topic's file).

@@ -33,6 +33,15 @@ pub enum Error {
     #[error("no topic {name}: no {name}.{} in {}", crate::words::TOPIC_SUFFIX, folder.display())]
     NoTopic { name: String, folder: PathBuf },
 
+    #[error("a new topic needs a name")]
+    NoName,
+
+    #[error("{name:?} can't name a topic: {why}")]
+    BadName { name: String, why: &'static str },
+
+    #[error("there's a topic {name} already: {}", path.display())]
+    TopicThere { name: String, path: PathBuf },
+
     #[error("no reminder {reminder:?} in {topic}")]
     NoReminder { topic: String, reminder: String },
 
@@ -42,9 +51,16 @@ pub enum Error {
     #[error("{reminder:?} is in {topic} already — undoing would write it twice")]
     AlreadyThere { topic: String, reminder: String },
 
-    #[error("picking needs a terminal — or name the TOPIC and the REMINDER")]
-    NeedsTerminal,
+    /// `what`: the arguments that name it instead — "the TOPIC", "the TOPIC and the REMINDER".
+    #[error("picking needs a terminal — or name {what}")]
+    NeedsTerminal { what: &'static str },
 
     #[error("the form failed: {source}")]
     Form { source: io::Error },
+
+    #[error("can't run {program}: {source}")]
+    Editor { program: String, source: io::Error },
+
+    #[error("{program} ended with {status}, so {} wasn't checked", path.display())]
+    EditorFailed { program: String, path: PathBuf, status: std::process::ExitStatus },
 }

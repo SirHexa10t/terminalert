@@ -4,13 +4,13 @@ version = "0.1.0"
 edition = "2024"
 # Set by let chains (`if let … && let …`), stable in edition 2024 since 1.88.
 rust-version = "1.88"
-description = "Reminders for the terminal: tables of tasks, half calendar and half to-do list, and which are due now"
+description = "Reminders for the terminal: tables of reminders, half calendar and half to-do list, and which are due now"
 license = "GPL-3.0-only"
 
 [features]
 default = ["cli"]
-# The command-line front end: clap, and terminal_choice's forms for marking tasks. Library users
-# can opt out with `default-features = false`.
+# The command-line front end: clap, and terminal_choice's forms and menu, for marking reminders
+# and picking topics. Library users can opt out with `default-features = false`.
 cli = ["dep:clap", "dep:terminal_choice"]
 
 [[bin]]

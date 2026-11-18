@@ -206,6 +206,11 @@ impl Topic {
         self.reminders.iter().find(|reminder| reminder.what == what)
     }
 
+    /// Its file's name: `bills.toml`.
+    pub fn file_name(&self) -> String {
+        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
     fn not_editable(&self) -> Error {
         Error::NotEditable { path: self.path.clone() }
     }

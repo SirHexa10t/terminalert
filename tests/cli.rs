@@ -31,6 +31,14 @@ impl Folder {
     fn run(&self, args: &[&str]) -> Output {
         terminalert(args, Some(&self.dir), None)
     }
+
+    /// `terminalert edit ARGS --folder <this>`, with `editor` as `$EDITOR` — always one, so no
+    /// test falls back to the desktop's opener.
+    fn edit(&self, args: &[&str], editor: &str) -> Output {
+        let mut command = command(&[&["edit"], args].concat());
+        command.arg("--folder").arg(&self.dir).env("EDITOR", editor);
+        command.output().unwrap()
+    }
 }
 
 impl Drop for Folder {
@@ -42,12 +50,7 @@ impl Drop for Folder {
 /// `terminalert ARGS`, handed `folder` with `--folder`, or `config_dir` as
 /// `TERMINALERT_CONFIG_DIR` — never the real user's.
 fn terminalert(args: &[&str], folder: Option<&Path>, config_dir: Option<&Path>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_terminalert"));
-    command
-        .args(args)
-        .env_remove("TERMINALERT_CONFIG_DIR")
-        .env("XDG_CONFIG_HOME", "/nonexistent")
-        .env("NO_COLOR", "1");
+    let mut command = command(args);
     if let Some(folder) = folder {
         command.arg("--folder").arg(folder);
     }
@@ -55,6 +58,17 @@ fn terminalert(args: &[&str], folder: Option<&Path>, config_dir: Option<&Path>) 
         command.env("TERMINALERT_CONFIG_DIR", dir);
     }
     command.output().unwrap()
+}
+
+/// `terminalert ARGS`, its environment never the real user's: no folder of theirs, no colours.
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_terminalert"));
+    command
+        .args(args)
+        .env_remove("TERMINALERT_CONFIG_DIR")
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("NO_COLOR", "1");
+    command
 }
 
 fn stdout(output: &Output) -> String {
@@ -98,7 +112,7 @@ fn show_says_what_is_due_and_nothing_else() {
     let shown = folder.run(&["show"]);
     assert_eq!(
         stdout(&shown),
-        "Upcoming in 1 day: birthday:Dana\nYou have 1 housefix reminders pending.\n"
+        "Upcoming in 1 day: birthday:Dana\nYou have 1 pending reminder for housefix.\n"
     );
     assert_eq!(shown.status.code(), Some(0));
     assert_eq!(stdout(&folder.run(&[])), stdout(&shown), "terminalert alone is show");
@@ -111,7 +125,7 @@ fn show_tells_a_broken_file_briefly() {
     folder.write("housefix.toml", "pending = '''\n-  Fix the door\n'''\n");
     folder.write("bills.toml", "recurring = true\npending = '''\n-  Rent\n'''\n");
     let shown = folder.run(&["show"]);
-    assert_eq!(stdout(&shown), "You have 1 housefix reminders pending.\n");
+    assert_eq!(stdout(&shown), "You have 1 pending reminder for housefix.\n");
     assert_eq!(
         stderr(&shown),
         "reminders: bills.toml, line 3: `-` (no timing) is for to-do files: in a recurring file, a reminder needs a timing to come back by\n"
@@ -199,6 +213,71 @@ fn picking_without_a_terminal_says_to_name_the_reminder() {
         stderr(&picked),
         "error: picking needs a terminal — or name the TOPIC and the REMINDER\n"
     );
+    assert_eq!(picked.status.code(), Some(2));
+}
+
+/// A named topic opens in the editor; once it closes, the file is read and its problems told —
+/// nothing, when it reads cleanly. An editor that can't run, or fails, says so.
+#[test]
+fn edit_opens_the_file_then_tells_its_problems() {
+    let folder = Folder::new("edit");
+    folder.write("housefix.toml", "pending = '''\n-  Fix the door\n'''\n");
+    folder.write("bills.toml", "urgency = 9\npending = '''\n-  Rent\n'''\n");
+    let clean = folder.edit(&["housefix"], " true ");
+    assert_eq!((stdout(&clean), stderr(&clean)), (String::new(), String::new()));
+    assert_eq!(clean.status.code(), Some(0));
+    assert_eq!(folder.read("housefix.toml"), "pending = '''\n-  Fix the door\n'''\n", "untouched");
+    let broken = folder.edit(&["bills"], "true");
+    assert_eq!(
+        stderr(&broken),
+        "bills.toml, line 1: urgency 9 isn't one: it's 1 (whenever) to 5 (ASAP)\n"
+    );
+    assert_eq!(broken.status.code(), Some(1));
+    let failed = folder.edit(&["housefix"], "false");
+    assert!(
+        stderr(&failed).starts_with("error: false ended with exit status: 1, so "),
+        "{}",
+        stderr(&failed)
+    );
+    assert!(stderr(&failed).ends_with("housefix.toml wasn't checked\n"), "{}", stderr(&failed));
+    assert_eq!(failed.status.code(), Some(2));
+    // Through the shell, a missing editor is the shell's "not found", its status 127.
+    let missing = folder.edit(&["housefix"], "/nonexistent/editor");
+    assert!(stderr(&missing).contains("/nonexistent/editor"), "{}", stderr(&missing));
+    assert!(
+        stderr(&missing).contains("error: /nonexistent/editor ended with exit status: 127, so "),
+        "{}",
+        stderr(&missing)
+    );
+    assert_eq!(missing.status.code(), Some(2));
+    let no_topic = folder.edit(&["bils"], "true");
+    assert!(
+        stderr(&no_topic).starts_with("error: no topic bils: no bils.toml in "),
+        "{}",
+        stderr(&no_topic)
+    );
+    assert_eq!(no_topic.status.code(), Some(2));
+}
+
+/// `$EDITOR` runs through the shell, as git runs it: the editor's flags can be written in it, and
+/// the file arrives as one argument, spaces and all — `test -f` succeeds only on a whole path.
+#[test]
+fn edit_takes_the_editor_s_flags_and_the_file_whole() {
+    let folder = Folder::new("edit_flags");
+    folder.write("car tax.toml", "pending = '''\n-  Pay it\n'''\n");
+    let flagged = folder.edit(&["car tax"], "true --wait");
+    assert_eq!((stderr(&flagged), flagged.status.code()), (String::new(), Some(0)));
+    let whole = folder.edit(&["car tax"], "test -f");
+    assert_eq!((stderr(&whole), whole.status.code()), (String::new(), Some(0)));
+}
+
+/// Picking a topic — or making one — needs a terminal; without one, it says to name the topic.
+#[test]
+fn edit_without_a_terminal_says_to_name_the_topic() {
+    let folder = Folder::new("edit_picking");
+    folder.write("housefix.toml", "pending = '''\n-  Fix the door\n'''\n");
+    let picked = folder.edit(&[], "true");
+    assert_eq!(stderr(&picked), "error: picking needs a terminal — or name the TOPIC\n");
     assert_eq!(picked.status.code(), Some(2));
 }
 
