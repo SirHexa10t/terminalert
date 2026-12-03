@@ -28,27 +28,28 @@ urgency = 3         # (default) optional: reminders are ordered by it
 #   # note     (optional) anything more — a second deadline, a word to yourself; shown in its alert
 
 # Timings — MONTH BEFORE DAY:
-#   2026-11-20          once, on November 20th, 2026 (in a recurring file: every November 20th, since 2026)
-#   04-12               every April 12th
-#   daily               every day
-#   mon                 every Monday
-#   mon,thu             every Monday and Thursday
-#   20th                every month, on the 20th (1st, 2nd, 3rd,... 31st; a month without that day is skipped)
-#   last                every month's last day
+#   2026-11-20          on 2026-11-20 (in a recurring file: yearly, on November 20th, since 2026)
+#   04-12               yearly, on April 12th
+#   daily
+#   mon                 weekly, on Monday
+#   mon,thu             weekly, on Mon/Thu
+#   20th                monthly, on the 20th (1st, 2nd, 3rd,... 31st; a month without that day is skipped)
+#   last                monthly, on its last day
 #   -                   none: a chore, pending until done
 # * Every few weeks, months or years — ISO 8601's repeat: R/<first date>/<period>, in W, M, Y or D
-#   R/2026-11-09/P2W    every 2 weeks from November 9th, 2026
-#   R/2026-12-01/P6M    every 6 months from December 1st, 2026
-#   R/2028-07-14/P4Y    every 4 years from July 14th, 2028
+#   R/2026-11-09/P2W    every 2 weeks, from 2026-11-09
+#   R/2026-12-01/P6M    every 6 months, from 2026-12-01
+#   R/2028-07-14/P4Y    every 4 years, from 2028-07-14
 # * Anything else is cron's — minute hour day-of-month month weekday, as a crontab line starts:
-#   * * 1 * *           the 1st of every month, as `1st` says it (`*`: every; `* *` for the time: all day)
-#   30 9 1 * *          the 1st of every month, at 09:30
-#   * * 9 */2 *         the 9th of every 2nd month, from January: Jan, Mar, May...
-#   * * 9 2-12/2 *      the 9th of every 2nd month, from February: Feb, Apr, Jun...
-#   * * 15 1,4,7,10 *   the 15th of January, April, July and October
-#   * * * * mon-fri     every weekday
+#   * * 1 * *           monthly, on the 1st, as `1st` says it (`*`: every; `* *` — or `0 0` — for the time: all day)
+#   30 9 1 * *          monthly, on the 1st, at 09:30
+#   * * 9 */2 *         in uneven-months (Jan, Mar, May...), on every 9th
+#   * * 9 2-12/2 *      in even-months (Feb, Apr, Jun...), on every 9th
+#   * * 15 1,4,7,10 *   in Jan/Apr/Jul/Oct, on every 15th
+#   * * * * mon-fri     weekly, on Mon/Tue/Wed/Thu/Fri
 #   (a day-of-month AND a weekday: a day matching EITHER one — cron's own rule)
-# * A date, a short form or a repeat may carry a time, after one space, 24-hour: "2026-11-20 10:30", "20th 09:00"
+# * A date, a short form or a repeat may carry a time, after one space, 24-hour: "2026-11-20 10:30", "20th 09:00";
+#   00:00 is the whole day, as no time is
 # * Recurring files take repeating timings; to-do files take full dates, or `-`
 # * In a yearly file — recurring, not sticky, every timing one day a year, none still ahead — a date written
 #   with its year has its alert count the years, up to that date: "Dana (36 years)"

@@ -9,7 +9,7 @@
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, ColorChoice, Parser, Subcommand};
 use jiff::Zoned;
 
 use crate::done::{Entry, How, Record};
@@ -63,6 +63,27 @@ impl Folder {
     }
 }
 
+/// When the output is coloured — `--color`, as `ls`, `grep` and `git` take it.
+#[derive(Args, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Color {
+    /// When to colour the output: `auto` — printing to a terminal, unless NO_COLOR is set —
+    /// `always` (for a program that captures it to print it on), or `never`.
+    #[arg(long, value_enum, value_name = "WHEN", default_value_t = ColorChoice::Auto)]
+    pub color: ColorChoice,
+}
+
+impl Color {
+    /// The colours to print in, as asked.
+    fn colors(self) -> Colors {
+        let auto = || std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+        match self.color {
+            ColorChoice::Always => Colors::Ansi,
+            ColorChoice::Auto if auto() => Colors::Ansi,
+            ColorChoice::Auto | ColorChoice::Never => Colors::Plain,
+        }
+    }
+}
+
 /// What `show` takes.
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShowArgs {
@@ -70,6 +91,8 @@ pub struct ShowArgs {
     /// says how far ahead it looked.
     #[arg(long)]
     pub quiet: bool,
+    #[command(flatten)]
+    pub color: Color,
     #[command(flatten)]
     pub folder: Folder,
 }
@@ -79,6 +102,8 @@ pub struct ShowArgs {
 pub struct TopicsArgs {
     /// Only these topics — a file's name without `.toml`; all of them by default.
     pub topics: Vec<String>,
+    #[command(flatten)]
+    pub color: Color,
     #[command(flatten)]
     pub folder: Folder,
 }
@@ -145,7 +170,7 @@ impl Cli {
     /// Does what the command line says; returns the exit status.
     pub fn run(self) -> u8 {
         match self.command {
-            None => Command::Show(ShowArgs { quiet: false, folder: self.folder }).run(),
+            None => Command::Show(ShowArgs { folder: self.folder, ..ShowArgs::default() }).run(),
             Some(command) if self.folder == Folder::default() => command.run(),
             Some(_) => {
                 eprintln!(
@@ -201,7 +226,7 @@ fn show(args: &ShowArgs, now: &Zoned) -> Exit {
     if due.is_empty() && !args.quiet {
         println!("{}", render::nothing_due(&shelf));
     }
-    print!("{}", render::alerts(&due, now, colors()));
+    print!("{}", render::alerts(&due, now, args.color.colors()));
     report_briefly(&shelf)
 }
 
@@ -210,8 +235,9 @@ fn schedule(args: &TopicsArgs, now: &Zoned) -> Exit {
         Ok(shelf) => shelf,
         Err(err) => return fatal(&err),
     };
+    let colors = args.color.colors();
     let schedules: Vec<String> =
-        shelf.iter().map(|(topic, record)| render::schedule(topic, record, now)).collect();
+        shelf.iter().map(|(topic, record)| render::schedule(topic, record, now, colors)).collect();
     if schedules.is_empty() {
         println!("No topics yet.");
     }
@@ -338,7 +364,7 @@ fn pick_reminders<'a>(
     given: Picked<'a>,
     now: &Zoned,
 ) -> Result<Option<Picked<'a>>> {
-    let mut form = marking_form(shelf, given.how, now);
+    let mut form = marking_form(shelf, given.how, given.for_good, now);
     if !run_form(&mut form, NAME_THE_REMINDER)? {
         return Ok(None);
     }
@@ -347,44 +373,72 @@ fn pick_reminders<'a>(
         Some(_) => How::Done,
         None => given.how,
     };
-    let for_good = given.for_good || form.checked(RECURRING).contains(&FOR_GOOD);
+    let for_good = form.chosen(RECURRING) == Some(FOR_GOOD);
+    // The form's boxes are the reminders, in the order it lists them: the topics', each topic's in
+    // its file's order — read by place, as two topics may each have a reminder of one name.
+    let ticked = form.items.iter().flat_map(|item| match item {
+        terminal_choice::Item::Checkboxes { options, .. } => {
+            options.iter().map(|option| option.checked).collect()
+        }
+        _ => Vec::new(),
+    });
     let reminders = shelf
         .iter()
-        .flat_map(|(topic, _)| {
-            form.checked(&group(topic)).into_iter().map(move |what| (topic, what.to_owned()))
-        })
+        .flat_map(|(topic, _)| topic.reminders.iter().map(move |each| (topic, each.what.clone())))
+        .zip(ticked)
+        .filter_map(|(reminder, ticked)| ticked.then_some(reminder))
         .collect();
     Ok(Some(Picked { reminders, how, for_good }))
 }
 
-/// The marking form: every reminder of the topics, ticked by choice, each with how it stands now —
-/// then how to mark them, opening on `how` (done, unless asked to skip), and for good.
-fn marking_form(shelf: &[(Topic, Record)], how: How, now: &Zoned) -> terminal_choice::Form {
-    let mut form = terminal_choice::Form::new()
+/// The marking form: how to mark first, opening on `how` (done, unless asked to skip); then every
+/// reminder of the topics, a section per topic that folds away — titled with its name and how many
+/// reminders it has — each noted with when it comes and, while due, how it stands; then whether a
+/// recurring reminder goes for good, opening on `for_good`.
+fn marking_form(
+    shelf: &[(Topic, Record)],
+    how: How,
+    for_good: bool,
+    now: &Zoned,
+) -> terminal_choice::Form {
+    let form = terminal_choice::Form::new()
         .title("Mark reminders")
         .comment("Tick what to mark, choose how, then Submit — Esc leaves everything as it is.");
+    let hows = [How::Done, How::Skipped];
+    let mut form =
+        radio(form, HOW, &hows.map(How::word), hows.iter().position(|each| *each == how));
+    let mut reminders = Vec::new();
     for (topic, record) in shelf {
-        let choices: Vec<terminal_choice::Choice> = topic
-            .reminders
-            .iter()
-            .map(|reminder| {
-                let state =
-                    due::state(reminder, &topic.settings, record.round(&reminder.what), now);
-                terminal_choice::Choice::named(reminder.what.clone())
-                    .note(render::table_when(&state, now))
-            })
-            .collect();
-        if !choices.is_empty() {
-            form = form.choices(group(topic), choices);
+        for (at, reminder) in topic.reminders.iter().enumerate() {
+            let state = due::state(reminder, &topic.settings, record.round(&reminder.what), now);
+            let mut choice = terminal_choice::Choice::named(reminder.what.clone())
+                .note(render::mark_note(&reminder.timing, &state, now));
+            if at == 0 {
+                choice = choice.heading(format!("{} ({})", topic.name, topic.reminders.len()));
+            }
+            reminders.push(choice);
         }
     }
-    let hows = [How::Done, How::Skipped];
-    form = form.radio(HOW, &hows.map(How::word));
-    // The builder opens a radio group with nothing chosen; its `chosen` is public for setting.
-    if let Some(terminal_choice::Item::Radio { chosen, .. }) = form.items.last_mut() {
-        *chosen = hows.iter().position(|each| *each == how);
+    if !reminders.is_empty() {
+        // One group, no label of its own: the topics' headings title it, each folding its topic.
+        form = form.choices("", reminders).collapsible();
     }
-    form.checkboxes(RECURRING, &[FOR_GOOD])
+    radio(form, RECURRING, &[THIS_ROUND, FOR_GOOD], Some(usize::from(for_good)))
+}
+
+/// `form` with a radio group added, opening on `chosen`: the builder opens one with nothing
+/// chosen, and its `chosen` is public for setting.
+fn radio(
+    form: terminal_choice::Form,
+    label: &str,
+    options: &[&str],
+    chosen: Option<usize>,
+) -> terminal_choice::Form {
+    let mut form = form.radio(label, options);
+    if let Some(terminal_choice::Item::Radio { chosen: opened, .. }) = form.items.last_mut() {
+        *opened = chosen;
+    }
+    form
 }
 
 /// The marks to undo, picked in a form — `None` when it's left without submitting.
@@ -421,9 +475,11 @@ fn group(topic: &Topic) -> String {
     topic.file_name()
 }
 
-/// The marking form's other groups.
+/// The marking form's radio groups, around its reminders. A radio rather than a box for "for good",
+/// so Ctrl+A — which ticks every box in a form — can't take recurring reminders out with the rest.
 const HOW: &str = "Mark as";
 const RECURRING: &str = "Recurring reminders";
+const THIS_ROUND: &str = "this round";
 const FOR_GOOD: &str = "for good: out of their files";
 
 /// The topic's file to open, picked by its number — or a new topic's, at 0, named and made from
@@ -569,15 +625,6 @@ fn report_briefly(shelf: &[(Topic, Record)]) -> Exit {
     if lines.is_empty() { Exit::Clean } else { Exit::Problems }
 }
 
-/// Colours when printing to a terminal — not when `NO_COLOR` asks otherwise.
-fn colors() -> Colors {
-    if std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
-        Colors::Ansi
-    } else {
-        Colors::Plain
-    }
-}
-
 /// A run that can't go on, said as clap says a usage error: `error: …`, never naming this program
 /// — through a program that offers a command as one of its own, the message is that command's.
 fn fatal(err: &Error) -> Exit {
@@ -591,21 +638,79 @@ mod tests {
 
     use super::*;
 
-    /// The marking form opens on how a mark would go: done — or skipped, when asked to skip.
+    /// A shelf of `files` — `(name, text)` — each topic with its record.
+    fn shelf(files: &[(&str, &str)]) -> Vec<(Topic, Record)> {
+        files
+            .iter()
+            .map(|(name, text)| {
+                let topic = Topic::parse(&Path::new("/r").join(name), (*text).into());
+                let record = Record::of(&topic.path);
+                (topic, record)
+            })
+            .collect()
+    }
+
+    /// The marking form opens on how a mark would go: done — or skipped, when asked to skip — and
+    /// on this round, never for good unless asked.
     #[test]
-    fn the_marking_form_opens_on_done() {
-        let topic = Topic::parse(
-            Path::new("/r/housefix.toml"),
-            "pending = '''\n-  Fix the door\n'''\n".into(),
-        );
-        let record = Record::of(&topic.path);
-        let shelf = [(topic, record)];
+    fn the_marking_form_opens_on_done_and_this_round() {
+        let shelf = shelf(&[("housefix.toml", "pending = '''\n-  Fix the door\n'''\n")]);
         let now = Zoned::now();
-        assert_eq!(marking_form(&shelf, How::Done, &now).chosen(HOW), Some(How::Done.word()));
-        assert_eq!(marking_form(&shelf, How::Skipped, &now).chosen(HOW), Some(How::Skipped.word()));
+        let form = |how, for_good| marking_form(&shelf, how, for_good, &now);
+        assert_eq!(form(How::Done, false).chosen(HOW), Some(How::Done.word()));
+        assert_eq!(form(How::Skipped, false).chosen(HOW), Some(How::Skipped.word()));
+        assert_eq!(form(How::Done, false).chosen(RECURRING), Some(THIS_ROUND));
+        assert_eq!(form(How::Done, true).chosen(RECURRING), Some(FOR_GOOD));
+        let boxes = form(How::Done, false)
+            .items
+            .iter()
+            .filter(|item| matches!(item, terminal_choice::Item::Checkboxes { .. }))
+            .count();
+        assert_eq!(boxes, 1, "the reminders are its only boxes: Ctrl+A can't reach for good");
+    }
+
+    /// How to mark comes first; then the reminders, a folding section per topic titled with its
+    /// name and count, each noted with when it comes — and, while due, how it stands.
+    #[test]
+    fn the_marking_form_sections_topics_and_notes_their_timings() {
+        let now = Zoned::now();
+        let today = now.date();
+        let shelf = shelf(&[
+            ("bills.toml", "recurring = true\npending = '''\nmon  Groceries\n'''\n"),
+            ("house-setups.toml", &format!("pending = '''\n-  Paint\n{today}  Plumber\n'''\n")),
+        ]);
+        let form = marking_form(&shelf, How::Done, false, &now);
+        assert!(form.collapsible);
+        let first =
+            form.items.iter().find(|item| !matches!(item, terminal_choice::Item::Comment(_)));
         assert!(
-            marking_form(&shelf, How::Done, &now).checked(RECURRING).is_empty(),
-            "never for good, unasked"
+            matches!(first, Some(terminal_choice::Item::Radio { label, .. }) if label == HOW),
+            "{first:?}"
+        );
+        let Some(terminal_choice::Item::Checkboxes { label, options }) =
+            form.items.iter().find(|item| matches!(item, terminal_choice::Item::Checkboxes { .. }))
+        else {
+            panic!("no reminders")
+        };
+        assert_eq!(label, "", "the headings title it");
+        let listed: Vec<(Option<&str>, &str, &str)> = options
+            .iter()
+            .map(|option| {
+                (
+                    option.heading.as_deref(),
+                    option.name.as_str(),
+                    option.note.as_deref().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(listed[0].0, Some("bills (1)"));
+        assert_eq!(listed[1], (Some("house-setups (2)"), "Paint", "whenever"));
+        assert_eq!(listed[2].0, None, "a heading opens its topic's section");
+        assert!(listed[0].2.starts_with("weekly, on Monday"), "{:?}", listed[0]);
+        assert!(
+            listed[2].2.starts_with("on ") && listed[2].2.ends_with(" · today"),
+            "{:?}",
+            listed[2]
         );
     }
 }

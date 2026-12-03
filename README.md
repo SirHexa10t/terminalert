@@ -7,7 +7,7 @@ coming up, what's due today, and what is still waiting to be done.
 ## Features
 
 - **One file per topic, one reminder per row**: when it's due, and what to remind of.
-- **Any rhythm**: a date (`2026-11-20`, or `04-12` every year), a short form (`daily`, `mon,thu`,
+- **Any rhythm**: a date (`2026-11-20`, or `04-12` yearly), a short form (`daily`, `mon,thu`,
   `20th`, `last`), an ISO 8601 repeat (`R/2028-07-14/P4Y`, every 4 years) or cron.
 - **What is due, at a glance**: reminders coming up and due today, listed; chores and must-do
   reminders counted per topic, overdue ones marked.
@@ -15,7 +15,8 @@ coming up, what's due today, and what is still waiting to be done.
   finished reminder moves to its topic's `.done` file.
 - **New topics in a few lines**, every setting shown at its default; any topic's file opened in
   your editor, its problems told once you close it.
-- **Schedules in words**, with their next dates, so you can check a file says what you meant.
+- **Schedules in words**, with their next dates — coloured by what is due — so you can check a
+  file says what you meant.
 - **Years counted** for birthdays and anniversaries: `Dana (36 years)`.
 
 ## Tech Stack Setup
@@ -57,7 +58,9 @@ terminalert undo                        # take a mark back
 terminalert edit                        # open a topic's file in $EDITOR — or make a new one
 ```
 
-`--folder DIR` reads another folder: `terminalert schedule --folder DIR`.
+`--folder DIR` reads another folder: `terminalert schedule --folder DIR`. `show` and `schedule`
+colour a terminal's output; `--color always` keeps the colours when it's piped, `--color never`
+leaves them out.
 
 What is due reads like this — one reminder as a sentence, several as a table — with the counted
 ones after:
@@ -75,10 +78,10 @@ A schedule, like this:
 
 ```
 birthday.toml — recurring, not sticky, notice 1 week, urgency 3 (soon)
-  Dana     every year on the 12th of April, since Thursday 12 April 1990
-           next: Mon 12 Apr 2027, Wed 12 Apr 2028, Thu 12 Apr 2029
-  Grandpa  every year on the 3rd of November
-           next: Wed 3 Nov 2027, Fri 3 Nov 2028, Sat 3 Nov 2029
+  Dana     yearly, on April 12th, since Thu 1990-04-12
+           next: Mon 2027-04-12, Wed 2028-04-12, Thu 2029-04-12
+  Grandpa  yearly, on November 3rd
+           next: Wed 2027-11-03, Fri 2028-11-03, Sat 2029-11-03
 ```
 
 bashrs carries terminalert as `remind`, `remind_mark`, `remind_undo`, `remind_schedule` and

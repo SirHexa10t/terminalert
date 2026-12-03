@@ -144,10 +144,7 @@ fn schedule_spells_timings_out() {
         said.starts_with("bills.toml — recurring, sticky, notice 1 day, urgency 4 (pressing)\n"),
         "{said}"
     );
-    assert!(
-        said.contains("  Water  the 9th of February, April, June, August, October and December\n"),
-        "{said}"
-    );
+    assert!(said.contains("  Water  in even-months, on every 9th\n"), "{said}");
     assert!(said.contains("next: "), "{said}");
     assert!(said.contains("  line 6: can't read the cron `* * 32 * *`"), "{said}");
     assert_eq!(schedule.status.code(), Some(1));
@@ -298,6 +295,26 @@ fn what_can_t_run_says_why() {
     let early = terminalert(&["--folder", folder.dir.to_str().unwrap(), "show"], None, None);
     assert!(stderr(&early).contains("options go after the command"), "{}", stderr(&early));
     assert_eq!(early.status.code(), Some(2));
+}
+
+/// `--color always` colours even into a pipe, NO_COLOR or not — a program capturing the output to
+/// print it on asks for that; `never` never does, and `auto` (the default) not into a pipe.
+#[test]
+fn colour_is_as_asked() {
+    let folder = Folder::new("colour");
+    folder.write("appointments.toml", &format!("pending = '''\n{}  Dentist\n'''\n", full_date(0)));
+    let shown = |args: &[&str]| stdout(&folder.run(args));
+    assert_eq!(
+        shown(&["show", "--color", "always"]),
+        "\x1b[1;33mDue today\x1b[0m: appointments:Dentist\n"
+    );
+    assert_eq!(shown(&["show", "--color", "never"]), "Due today: appointments:Dentist\n");
+    assert_eq!(shown(&["show"]), "Due today: appointments:Dentist\n", "auto: no terminal here");
+    assert!(
+        shown(&["schedule", "--color", "always"]).starts_with("\x1b[1mappointments.toml\x1b[0m")
+    );
+    let wrong = folder.run(&["show", "--color", "sometimes"]);
+    assert_eq!(wrong.status.code(), Some(2), "clap refuses it: {}", stderr(&wrong));
 }
 
 /// With no folder handed over, `TERMINALERT_CONFIG_DIR` is the folder.

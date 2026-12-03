@@ -7,8 +7,8 @@ notice = "2 weeks"
 pending = '''
 # Timing          Reminder
 12-31             New Year's Eve party
-# every 6 months, from December 1st, 2026
+# every 6 months, from 2026-12-01
 R/2026-12-01/P6M  Dental check-up
-# every 4 years, from July 14th, 2028
+# every 4 years, from 2028-07-14
 R/2028-07-14/P4Y  Summer Olympics open
 '''

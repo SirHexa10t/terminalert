@@ -109,7 +109,7 @@ impl Timing {
         }
         if text.starts_with('@') {
             return Err(format!(
-                "cron's `{text}` isn't taken: it's one moment at midnight, not the whole day — write `{}`, or cron's five fields (`* * 1 * *`)",
+                "cron's `{text}` isn't taken: write `{}`, or cron's five fields (`* * 1 * *`)",
                 words::DAILY
             ));
         }
@@ -117,7 +117,12 @@ impl Timing {
         let timing = match tokens[..] {
             [_, _, _, _, _] => Timing::Repeating(Box::new(Repeat::cron(text, None)?)),
             [form] => short(form, None, recurring)?,
-            [form, time] => short(form, Some(parse_time(time)?), recurring)?,
+            // Midnight is the day itself, as no time is (the developer's call, 2026-12-03): a
+            // reminder at 00:00 would otherwise pass as its day begins, never due today.
+            [form, time] => {
+                let time = parse_time(time)?;
+                short(form, (time != Time::midnight()).then_some(time), recurring)?
+            }
             _ => return Err(unreadable(text)),
         };
         if !recurring && matches!(timing, Timing::Repeating(_) | Timing::Interval(_)) {
@@ -185,7 +190,7 @@ impl Timing {
 /// What can't be read as a timing, said with what can.
 fn unreadable(text: &str) -> String {
     format!(
-        "can't read the timing `{text}`: write a date (2026-11-20; 04-12 for every year), `{}`, a weekday (`mon`, `mon,thu`), a day of the month (`20th`), `{}`, a repeat (`R/2028-07-14/P4Y`), cron's five fields, or `{}` for none",
+        "can't read the timing `{text}`: write a date (2026-11-20; 04-12 yearly), `{}`, a weekday (`mon`, `mon,thu`), a day of the month (`20th`), `{}`, a repeat (`R/2028-07-14/P4Y`), cron's five fields, or `{}` for none",
         words::DAILY,
         words::LAST,
         words::NO_TIMING
@@ -341,9 +346,10 @@ impl Repeat {
         self.since
     }
 
-    /// Whether each of its dates is a whole day: its time is cron's `* *`.
+    /// Whether each of its dates is a whole day: its time is cron's `* *` — or midnight alone,
+    /// `0 0`, which is the day itself as no time is.
     pub fn all_day(&self) -> bool {
-        self.fields[0] == "*" && self.fields[1] == "*"
+        (self.fields[0] == "*" && self.fields[1] == "*") || self.times() == (vec![0], vec![0])
     }
 
     /// The days of the month it names, from 1 (empty for the month's last day, `last`).
@@ -564,6 +570,24 @@ mod tests {
         occurrences.iter().map(Occurrence::key).collect()
     }
 
+    /// Midnight is the day itself, as no time is: written after a date, a short form or a repeat,
+    /// or as cron's `0 0`, it makes a whole day — due today until the day ends, not a moment that
+    /// passes as it begins. Midnight among other times stays a moment.
+    #[test]
+    fn midnight_is_the_whole_day() {
+        let now = at("2026-11-15T09:00");
+        for written in ["0 0 15 * *", "15th 00:00", "* * 15 * *", "R/2026-11-15/P1M 00:00"] {
+            let (latest, _) = recurring(written).around(&now);
+            let latest = latest.unwrap_or_else(|| panic!("{written}: no date"));
+            assert!(latest.all_day, "{written}");
+            assert_eq!(latest.end(), at("2026-11-16T00:00"), "{written}: over when the day is");
+        }
+        let once = Timing::parse("2026-11-20 00:00", false).unwrap();
+        assert!(matches!(once, Timing::Once { time: None, .. }), "{once:?}");
+        let Timing::Repeating(twice) = recurring("0 0,12 * * *") else { panic!("cron") };
+        assert!(!twice.all_day(), "midnight and noon: two moments");
+    }
+
     /// Every form the template shows is read, in the files it belongs in.
     #[test]
     fn every_form_reads_where_it_belongs() {
@@ -613,8 +637,8 @@ mod tests {
             ("2026-02-30", "isn't a date"),
             ("mon 25:00", "can't read the time"),
             ("mon 9:5", "can't read the time"),
-            ("@daily", "one moment at midnight"),
-            ("@monthly", "one moment at midnight"),
+            ("@daily", "`@daily` isn't taken: write `daily`"),
+            ("@monthly", "`@monthly` isn't taken: write `daily`, or cron's five fields"),
             ("* * L * *", "isn't cron as crontab writes it"),
             ("0 * * 9 * *", "can't read the timing"),
             ("* * 31 2 *", "never comes"),

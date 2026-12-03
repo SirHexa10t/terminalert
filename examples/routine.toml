@@ -1,4 +1,4 @@
-# A routine: every day, or by the weekday's first three letters — several joined by commas —
+# A routine: daily, or by the weekday's first three letters — several joined by commas —
 # and a time after one space.
 
 recurring = true

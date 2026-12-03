@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use jiff::Zoned;
-use jiff::civil::Date;
+use jiff::civil::{Date, Time};
 use jiff::fmt::friendly::{Designator, Spacing, SpanPrinter};
 
 use crate::done::{Entry, Record};
-use crate::due::{Alert, Count, Due, State};
+use crate::due::{self, Alert, Count, Due, State};
 use crate::timing::{Occurrence, Repeat, Timing};
 use crate::topic::Topic;
 use crate::words;
@@ -26,6 +26,12 @@ const TODAY: &str = "\x1b[1;33m";
 const UPCOMING: &str = "\x1b[36m";
 const OVERDUE: &str = "\x1b[1;31m";
 const RESET: &str = "\x1b[0m";
+
+/// The schedule's: a file's name, what is said beside it (its settings, the next dates), and a
+/// problem in it — plain red, apart from an overdue reminder's bold red.
+const BOLD: &str = "\x1b[1m";
+const DIM: &str = "\x1b[2m";
+const PROBLEM: &str = "\x1b[31m";
 
 impl Colors {
     fn paint(self, color: &str, text: &str) -> String {
@@ -174,13 +180,13 @@ fn sentence_when(state: &State, now: &Zoned) -> String {
             1 => format!("Upcoming in 1 day{}", at_time(at)),
             days => format!("Upcoming in {days} days{}", at_time(at)),
         },
-        State::Overdue(at) => format!("Overdue since {}", short_date(at.start.date())),
+        State::Overdue(at) => format!("Overdue since {}", date_words(at.start.date())),
         State::Quiet | State::Pending => "Pending".to_owned(),
     }
 }
 
 /// A reminder's time, as a table's When column says it: "in 3 days", "today", "overdue since …".
-pub(crate) fn table_when(state: &State, now: &Zoned) -> String {
+fn table_when(state: &State, now: &Zoned) -> String {
     match state {
         State::Today(_) => "today".to_owned(),
         State::Upcoming(at) => match days_until(at, now) {
@@ -188,14 +194,14 @@ pub(crate) fn table_when(state: &State, now: &Zoned) -> String {
             1 => format!("in 1 day{}", at_time(at)),
             days => format!("in {days} days{}", at_time(at)),
         },
-        State::Overdue(at) => format!("overdue since {}", short_date(at.start.date())),
+        State::Overdue(at) => format!("overdue since {}", date_words(at.start.date())),
         State::Quiet | State::Pending => words::NO_TIMING.to_owned(),
     }
 }
 
 /// " at 18:00" for a moment; nothing for a whole day.
 fn at_time(at: &Occurrence) -> String {
-    if at.all_day { String::new() } else { format!(" at {}", at.start.strftime("%H:%M")) }
+    if at.all_day { String::new() } else { clock(at.start.time()) }
 }
 
 /// Days from `now`'s date to the occurrence's.
@@ -204,40 +210,46 @@ fn days_until(at: &Occurrence, now: &Zoned) -> i32 {
 }
 
 /// A topic's schedule: its settings, each reminder's timing in words with its next dates, and
-/// every problem in its file.
-pub fn schedule(topic: &Topic, record: &Record, now: &Zoned) -> String {
+/// every problem in its file. Coloured, the file's name is bold and its settings dim; a
+/// reminder's name has its alert's colour — overdue, due today, or coming within its notice — its
+/// next dates are dim, and the file's problems red.
+pub fn schedule(topic: &Topic, record: &Record, now: &Zoned, colors: Colors) -> String {
     let settings = &topic.settings;
     let mut out = String::new();
-    writeln!(
-        out,
-        "{} — {}, {}, notice {}, urgency {} ({})",
-        topic.file_name(),
+    let said = format!(
+        "— {}, {}, notice {}, urgency {} ({})",
         if settings.recurring { "recurring" } else { "a to-do list" },
         if settings.sticky { "sticky" } else { "not sticky" },
         notice_words(settings.notice),
         settings.urgency.level(),
         settings.urgency.word()
-    )
-    .unwrap();
+    );
+    writeln!(out, "{} {}", colors.paint(BOLD, &topic.file_name()), colors.paint(DIM, &said))
+        .unwrap();
     let width =
         topic.reminders.iter().map(|reminder| reminder.what.chars().count()).max().unwrap_or(0);
     for reminder in &topic.reminders {
-        writeln!(out, "  {:<width$}  {}", reminder.what, describe(&reminder.timing)).unwrap();
+        let state = due::state(reminder, settings, record.round(&reminder.what), now);
+        // Padded by the name's own width: colour codes take no column.
+        let pad = " ".repeat(width - reminder.what.chars().count());
+        let name = colors.state(&state, &reminder.what);
+        writeln!(out, "  {name}{pad}  {}", describe(&reminder.timing)).unwrap();
         let next: Vec<String> = reminder
             .timing
             .upcoming(now, 3)
             .iter()
-            .map(|at| short_date(at.start.date()) + &at_time(at))
+            .map(|at| date_words(at.start.date()) + &at_time(at))
             .collect();
         if !next.is_empty() {
-            writeln!(out, "  {:<width$}  next: {}", "", next.join(", ")).unwrap();
+            let next = colors.paint(DIM, &format!("next: {}", next.join(", ")));
+            writeln!(out, "  {:<width$}  {next}", "").unwrap();
         }
     }
     if let Some(err) = record.unreadable() {
-        writeln!(out, "  {err}").unwrap();
+        writeln!(out, "  {}", colors.paint(PROBLEM, &err.to_string())).unwrap();
     }
     for problem in &topic.problems {
-        writeln!(out, "  {problem}").unwrap();
+        writeln!(out, "  {}", colors.paint(PROBLEM, &problem.to_string())).unwrap();
     }
     out
 }
@@ -307,7 +319,7 @@ pub fn made(path: &Path) -> String {
     format!("Made {} from the template.", path.display())
 }
 
-/// What a mark did: "Marked bills:Rent done — the round of Sun 1 Nov 2026."
+/// What a mark did: "Marked bills:Rent done — the round of Sun 2026-11-01."
 pub fn marked(topic: &str, entry: &Entry) -> String {
     let round = match (&entry.row, &entry.due) {
         (None, Some(key)) => format!(" — the round of {}", key_words(key)),
@@ -317,7 +329,7 @@ pub fn marked(topic: &str, entry: &Entry) -> String {
     format!("Marked {topic}:{} {}{round}.", entry.reminder, entry.how.word())
 }
 
-/// What an undo did: "Undid bills:Rent, done on Fri 6 Nov 2026."
+/// What an undo did: "Undid bills:Rent, done on Fri 2026-11-06 at 09:00."
 pub fn undone(topic: &str, entry: &Entry) -> String {
     let back = if entry.row.is_some() { " — back in its file" } else { "" };
     format!(
@@ -328,7 +340,7 @@ pub fn undone(topic: &str, entry: &Entry) -> String {
     )
 }
 
-/// A mark in an undo form: "Rent — done Fri 6 Nov 2026 09:00, the round of Sun 1 Nov 2026".
+/// A mark in an undo form: "Rent — done on Fri 2026-11-06 at 09:00, the round of Sun 2026-11-01".
 pub fn entry_label(entry: &Entry) -> String {
     let round = match (&entry.row, &entry.due) {
         (None, Some(key)) => format!(", the round of {}", key_words(key)),
@@ -337,120 +349,124 @@ pub fn entry_label(entry: &Entry) -> String {
     format!("{} — {} {}{round}", entry.reminder, entry.how.word(), marked_words(&entry.marked))
 }
 
-/// When a mark was made, in words: "on Fri 6 Nov 2026 at 09:00".
+/// When a mark was made, in words: "on Fri 2026-11-06 at 09:00".
 fn marked_words(marked: &str) -> String {
     match marked.parse::<Zoned>() {
-        Ok(at) => format!("on {} at {}", short_date(at.date()), at.strftime("%H:%M")),
+        Ok(at) => format!("on {}{}", date_words(at.date()), clock(at.time())),
         Err(_) => marked.to_owned(),
     }
 }
 
-/// A recorded round's key in words: "Sun 1 Nov 2026", "Mon 9 Nov 2026 at 18:00".
+/// A recorded round's key in words: "Sun 2026-11-01", "Mon 2026-11-09 at 18:00".
 fn key_words(key: &str) -> String {
     // A whole day's key is its date alone, which a date and time would also read — as midnight.
     if key.contains('T')
         && let Ok(at) = key.parse::<jiff::civil::DateTime>()
     {
-        return format!("{} at {}", short_date(at.date()), at.strftime("%H:%M"));
+        return format!("{}{}", date_words(at.date()), clock(at.time()));
     }
-    key.parse::<Date>().map(short_date).unwrap_or_else(|_| key.to_owned())
+    key.parse::<Date>().map(date_words).unwrap_or_else(|_| key.to_owned())
 }
 
-/// A timing in words.
+/// A timing in words: when it comes, as [`comes`] says it — and a chore said in full.
 pub fn describe(timing: &Timing) -> String {
     match timing {
         Timing::None => "no timing: a chore, pending until done".to_owned(),
+        Timing::Once { .. } | Timing::Repeating(_) | Timing::Interval(_) => comes(timing),
+    }
+}
+
+/// When a timing comes, how often first: "weekly, on Monday", "monthly, on the 15th", "yearly,
+/// on March 1st", "every 2 weeks, from Mon 2026-11-09" — a date with no rhythm "on Fri 2026-11-20",
+/// as it comes once; "whenever", a chore.
+fn comes(timing: &Timing) -> String {
+    match timing {
+        Timing::None => "whenever".to_owned(),
         Timing::Once { date, time } => {
-            let time =
-                time.map(|time| format!(" at {}", time.strftime("%H:%M"))).unwrap_or_default();
-            format!("once, on {}{time}", long_date(*date))
+            format!("on {}{}", date_words(*date), time.map(clock).unwrap_or_default())
         }
         Timing::Repeating(repeat) => repeating(repeat),
         Timing::Interval(interval) => {
-            let time = interval
-                .time()
-                .map(|time| format!(", at {}", time.strftime("%H:%M")))
-                .unwrap_or_default();
+            let time = interval.time().map(|time| format!(",{}", clock(time))).unwrap_or_default();
             let period = period_words(interval.period());
-            format!("every {period} from {}{time}", long_date(interval.start()))
+            format!("{period}, from {}{time}", date_words(interval.start()))
         }
     }
 }
 
-/// A repeat's period in words: "4 years", "2 weeks" — "month", not "1 month", for one unit once,
-/// so it reads "every month".
+/// A reminder's note in the marking form: when it comes — "weekly, on Monday", "on Fri
+/// 2026-11-20", "whenever" for a chore — then, while it is due, coming within its notice or
+/// overdue, how it stands: "weekly, on Monday · today".
+pub(crate) fn mark_note(timing: &Timing, state: &State, now: &Zoned) -> String {
+    match state {
+        State::Today(_) | State::Upcoming(_) | State::Overdue(_) => {
+            format!("{} · {}", comes(timing), table_when(state, now))
+        }
+        State::Quiet | State::Pending => comes(timing),
+    }
+}
+
+/// A repeat's period in words, how often first: one unit once is its adverb — "yearly",
+/// "monthly", "weekly", "daily" — any other "every 2 weeks", "every 1 year and 6 months".
 fn period_words(period: jiff::Span) -> String {
     let units = [
-        (i64::from(period.get_years()), "year"),
-        (i64::from(period.get_months()), "month"),
-        (i64::from(period.get_weeks()), "week"),
-        (i64::from(period.get_days()), "day"),
+        (i64::from(period.get_years()), "year", "yearly"),
+        (i64::from(period.get_months()), "month", "monthly"),
+        (i64::from(period.get_weeks()), "week", "weekly"),
+        (i64::from(period.get_days()), "day", "daily"),
     ];
-    let parts: Vec<(i64, &str)> = units.into_iter().filter(|(count, _)| *count != 0).collect();
+    let parts: Vec<(i64, &str, &str)> =
+        units.into_iter().filter(|(count, ..)| *count != 0).collect();
     match parts.as_slice() {
-        [(1, unit)] => (*unit).to_owned(),
+        [(1, _, adverb)] => (*adverb).to_owned(),
         _ => {
             let parts: Vec<String> = parts
                 .iter()
-                .map(|(count, unit)| {
+                .map(|(count, unit, _)| {
                     format!("{count} {unit}{}", if *count == 1 { "" } else { "s" })
                 })
                 .collect();
-            list(&parts)
+            format!("every {}", list(&parts))
         }
     }
 }
 
-/// A repeating timing in words: its days, its months listed out — so `*/2` and `2-12/2` say
-/// which months they are — its time, and the date it starts from.
+/// A repeating timing in words, how often first — "daily", "weekly, on Monday and Thursday",
+/// "monthly, on the 1st and 15th", "yearly, on April 12th"; on some months, named as
+/// [`months_words`] names them, "in Q1, on the 15th" — then its time, and the date it starts
+/// from.
 fn repeating(repeat: &Repeat) -> String {
     let [_, _, day, _, weekday] = repeat.fields();
     let months = repeat.months();
     let every_month = months.len() == 12;
-    let month_names = list(
-        &months
-            .iter()
-            .map(|&month| words::MONTHS[usize::from(month) - 1].to_owned())
-            .collect::<Vec<_>>(),
-    );
+    let ordinals = || list(&repeat.days().iter().map(|&day| ordinal(day)).collect::<Vec<_>>());
+    // "on the 15th" of every month, but "on every 15th" of some — each of theirs (the developer's
+    // words, 2026-12-03).
+    let article = if months.len() > 1 && !every_month { "every" } else { "the" };
     let days = (day != "*").then(|| {
-        if day == "L" {
-            "the last day".to_owned()
-        } else {
-            format!(
-                "the {}",
-                list(&repeat.days().iter().map(|&day| ordinal(day)).collect::<Vec<_>>())
-            )
-        }
+        if day == "L" { format!("{article} last day") } else { format!("{article} {}", ordinals()) }
     });
-    let weekdays = (weekday != "*").then(|| {
-        let names: Vec<String> = repeat
-            .weekdays()
-            .iter()
-            .map(|&day| words::WEEKDAYS[usize::from(day)].1.to_owned())
-            .collect();
-        format!("every {}", list(&names))
-    });
-    let of_months = |days: &str| {
-        if every_month {
-            format!("{days} of every month")
-        } else {
-            format!("{days} of {month_names}")
-        }
-    };
+    let weekdays =
+        (weekday != "*").then(|| format!("weekly, on {}", weekdays_words(&repeat.weekdays())));
+    let named = months_words(&months);
     let dates = match (days, weekdays) {
-        (None, None) if every_month => "every day".to_owned(),
-        (None, None) => format!("every day of {month_names}"),
-        (Some(days), None) if months.len() == 1 && repeat.days().len() == 1 => {
-            format!("every year on {days} of {month_names}")
+        (None, None) if every_month => "daily".to_owned(),
+        (None, None) => format!("daily, in {named}"),
+        // One month: a date of the year, the month before the day — "yearly, on April 12th".
+        (Some(_), None) if months.len() == 1 && day != "L" => {
+            format!("yearly, on {named} {}", ordinals())
         }
-        (Some(days), None) => of_months(&days),
+        (Some(days), None) if every_month => format!("monthly, on {days}"),
+        (Some(days), None) => format!("in {named}, on {days}"),
         (None, Some(weekdays)) if every_month => weekdays,
-        (None, Some(weekdays)) => format!("{weekdays}, in {month_names}"),
-        (Some(days), Some(weekdays)) => format!("{}, and {weekdays}", of_months(&days)),
+        (None, Some(weekdays)) => format!("{weekdays}, in {named}"),
+        (Some(days), Some(weekdays)) if every_month => {
+            format!("monthly, on {days}, and {weekdays}")
+        }
+        (Some(days), Some(weekdays)) => format!("in {named}, on {days}, and {weekdays}"),
     };
     let since =
-        repeat.since().map(|since| format!(", since {}", long_date(since))).unwrap_or_default();
+        repeat.since().map(|since| format!(", since {}", date_words(since))).unwrap_or_default();
     format!("{dates}{}{since}", times(repeat))
 }
 
@@ -492,24 +508,43 @@ fn list(items: &[String]) -> String {
     }
 }
 
-/// "Friday 20 November 2026".
-fn long_date(date: Date) -> String {
+/// A date, year first, as the files write one — "Fri 2026-11-20" — its weekday ahead of it: the
+/// one way terminalert writes a date (the developer's call, 2026-12-03: year, month, then day).
+fn date_words(date: Date) -> String {
     let weekday =
         words::WEEKDAYS[usize::from(date.weekday().to_sunday_zero_offset().unsigned_abs())].1;
-    format!(
-        "{weekday} {} {} {}",
-        date.day(),
-        words::MONTHS[usize::from(date.month().unsigned_abs()) - 1],
-        date.year()
-    )
+    format!("{} {date}", &weekday[..3])
 }
 
-/// "Fri 20 Nov 2026".
-fn short_date(date: Date) -> String {
-    let weekday =
-        words::WEEKDAYS[usize::from(date.weekday().to_sunday_zero_offset().unsigned_abs())].1;
-    let month = words::MONTHS[usize::from(date.month().unsigned_abs()) - 1];
-    format!("{} {} {} {}", &weekday[..3], date.day(), &month[..3], date.year())
+/// " at 18:00" — nothing for midnight, which is the day itself.
+fn clock(time: Time) -> String {
+    if time == Time::midnight() { String::new() } else { format!(" at {}", time.strftime("%H:%M")) }
+}
+
+/// Weekdays in words: one in full — "Monday"; several shortened, `/` between — "Mon/Thu" (the
+/// developer's words, 2026-12-03), as several months are.
+fn weekdays_words(weekdays: &[u16]) -> String {
+    let name = |day: u16| words::WEEKDAYS[usize::from(day)].1;
+    match weekdays {
+        [one] => name(*one).to_owned(),
+        _ => weekdays.iter().map(|&day| &name(day)[..3]).collect::<Vec<_>>().join("/"),
+    }
+}
+
+/// Months in words: one in full — "April"; a quarter's three as "Q1" to "Q4"; the six odd ones
+/// "uneven-months", the six even "even-months"; any others shortened, `/` between —
+/// "Jan/Apr/Jul/Oct" (the developer's words, 2026-12-03).
+fn months_words(months: &[u16]) -> String {
+    let name = |month: u16| words::MONTHS[usize::from(month) - 1];
+    match months {
+        [one] => name(*one).to_owned(),
+        [first, second, third] if first % 3 == 1 && *second == first + 1 && *third == first + 2 => {
+            format!("Q{}", first / 3 + 1)
+        }
+        [1, 3, 5, 7, 9, 11] => "uneven-months".to_owned(),
+        [2, 4, 6, 8, 10, 12] => "even-months".to_owned(),
+        _ => months.iter().map(|&month| &name(month)[..3]).collect::<Vec<_>>().join("/"),
+    }
 }
 
 #[cfg(test)]
@@ -527,54 +562,56 @@ mod tests {
         describe(&Timing::parse(timing, true).unwrap())
     }
 
-    /// Each timing says when it is in words — every-other-month ones naming their months, so
-    /// the two the template shows can't be told apart wrongly.
+    /// Each timing says when it is in words, how often first — "monthly, on the 15th", "yearly,
+    /// on March 1st" — a date year first, "Fri 2026-11-20", and a time only when it isn't
+    /// midnight, which is the day itself (the developer's wording, 2026-12-03).
     #[test]
     fn timings_in_words() {
+        assert_eq!(words("* * 1 * *"), "monthly, on the 1st");
+        assert_eq!(words("30 9 1,15 * *"), "monthly, on the 1st and 15th, at 09:30");
+        assert_eq!(words("last"), "monthly, on the last day");
+        assert_eq!(words("20th"), "monthly, on the 20th");
+        assert_eq!(words("04-12"), "yearly, on April 12th");
+        assert_eq!(words("* * 1,15 4 *"), "yearly, on April 1st and 15th");
+        assert_eq!(words("1990-04-12"), "yearly, on April 12th, since Thu 1990-04-12");
+        assert_eq!(words("daily"), "daily");
+        assert_eq!(words("0 9,18 * * *"), "daily, at 09:00 and 18:00");
+        assert_eq!(words("*/15 * * * *"), "daily, at the times cron writes as `*/15 *`");
+        assert_eq!(words("mon,thu 18:00"), "weekly, on Mon/Thu, at 18:00");
+        assert_eq!(words("* * * * mon-fri"), "weekly, on Mon/Tue/Wed/Thu/Fri");
+        assert_eq!(words("* * 13 * fri"), "monthly, on the 13th, and weekly, on Friday");
+        assert_eq!(words("* * * 4 mon"), "weekly, on Monday, in April");
         assert_eq!(
-            words("* * 9 */2 *"),
-            "the 9th of January, March, May, July, September and November"
+            words("* * * * sat,sun"),
+            "weekly, on Sun/Sat",
+            "a week from Sunday, as cron counts"
         );
-        assert_eq!(
-            words("* * 9 2-12/2 *"),
-            "the 9th of February, April, June, August, October and December"
-        );
-        assert_eq!(words("* * 1 * *"), "the 1st of every month");
-        assert_eq!(words("30 9 1,15 * *"), "the 1st and 15th of every month, at 09:30");
-        assert_eq!(words("last"), "the last day of every month");
-        assert_eq!(words("04-12"), "every year on the 12th of April");
-        assert_eq!(
-            words("1990-04-12"),
-            "every year on the 12th of April, since Thursday 12 April 1990"
-        );
-        assert_eq!(words("daily"), "every day");
-        assert_eq!(words("20th"), "the 20th of every month");
-        assert_eq!(words("R/2028-07-14/P4Y"), "every 4 years from Friday 14 July 2028");
-        assert_eq!(
-            words("R/2026-11-09/P2W 18:00"),
-            "every 2 weeks from Monday 9 November 2026, at 18:00"
-        );
-        assert_eq!(words("R/2026-01-31/P1M"), "every month from Saturday 31 January 2026");
-        assert_eq!(
-            words("R/2026-01-01/P1Y6M"),
-            "every 1 year and 6 months from Thursday 1 January 2026"
-        );
-        assert_eq!(words("mon,thu 18:00"), "every Monday and Thursday, at 18:00");
-        assert_eq!(
-            words("* * * * mon-fri"),
-            "every Monday, Tuesday, Wednesday, Thursday and Friday"
-        );
-        assert_eq!(words("* * 13 * fri"), "the 13th of every month, and every Friday");
-        assert_eq!(words("0 9,18 * * *"), "every day, at 09:00 and 18:00");
-        assert_eq!(words("*/15 * * * *"), "every day, at the times cron writes as `*/15 *`");
-        assert_eq!(
-            describe(&Timing::parse("2026-11-20 10:30", false).unwrap()),
-            "once, on Friday 20 November 2026 at 10:30"
-        );
-        assert_eq!(
-            describe(&Timing::parse("-", false).unwrap()),
-            "no timing: a chore, pending until done"
-        );
+        assert_eq!(words("R/2028-07-14/P4Y"), "every 4 years, from Fri 2028-07-14");
+        assert_eq!(words("R/2026-11-09/P2W 18:00"), "every 2 weeks, from Mon 2026-11-09, at 18:00");
+        assert_eq!(words("R/2026-01-31/P1M"), "monthly, from Sat 2026-01-31");
+        assert_eq!(words("R/2026-01-01/P1Y6M"), "every 1 year and 6 months, from Thu 2026-01-01");
+        let once = |written| describe(&Timing::parse(written, false).unwrap());
+        assert_eq!(once("2026-11-20 10:30"), "on Fri 2026-11-20 at 10:30");
+        assert_eq!(once("-"), "no timing: a chore, pending until done");
+        // Midnight is the day: no time said.
+        assert_eq!(words("0 0 15 * *"), "monthly, on the 15th");
+        assert_eq!(words("R/2026-11-09/P2W 00:00"), "every 2 weeks, from Mon 2026-11-09");
+        assert_eq!(once("2026-11-20 00:00"), "on Fri 2026-11-20");
+    }
+
+    /// Some months are named, so `*/2` and `2-12/2` can't be told apart wrongly: one in full; a
+    /// quarter's three as Q1 to Q4; the six odd ones, or the six even, by that; any others
+    /// shortened, `/` between — and across several, a day is each of theirs: "on every 15th".
+    #[test]
+    fn months_are_named_by_what_they_make() {
+        assert_eq!(words("* * 9 */2 *"), "in uneven-months, on every 9th");
+        assert_eq!(words("* * 9 2-12/2 *"), "in even-months, on every 9th");
+        assert_eq!(words("* * 15 1-3 *"), "in Q1, on every 15th");
+        assert_eq!(words("* * 15 10-12 *"), "in Q4, on every 15th");
+        assert_eq!(words("* * 15 2-4 *"), "in Feb/Mar/Apr, on every 15th", "not a quarter");
+        assert_eq!(words("* * 15 1,4,7,10 *"), "in Jan/Apr/Jul/Oct, on every 15th");
+        assert_eq!(words("* * 1,15 2,10,12 *"), "in Feb/Oct/Dec, on every 1st and 15th");
+        assert_eq!(words("* * * 6 *"), "daily, in June");
     }
 
     /// One listed reminder is a sentence; several, a table with headers; the counts follow.
@@ -666,11 +703,11 @@ mod tests {
         };
         assert_eq!(
             marked("bills", &entry("2026-11-01")),
-            "Marked bills:Rent done — the round of Sun 1 Nov 2026."
+            "Marked bills:Rent done — the round of Sun 2026-11-01."
         );
         assert_eq!(
             marked("bills", &entry("2026-11-01T09:30")),
-            "Marked bills:Rent done — the round of Sun 1 Nov 2026 at 09:30."
+            "Marked bills:Rent done — the round of Sun 2026-11-01 at 09:30."
         );
     }
 
@@ -728,6 +765,67 @@ mod tests {
             colored,
             "You have 1 pending reminder for bills (\x1b[1;31m1 overdue\x1b[0m).\n"
         );
+    }
+
+    /// Coloured, a schedule's file name is bold and its settings dim, each reminder's name in its
+    /// alert's colour — none for one not yet due — its next dates dim, the file's problems red;
+    /// plain, it is the same words, laid out the same.
+    #[test]
+    fn a_schedule_colours_its_parts_and_names_by_state() {
+        let topic = Topic::parse(
+            Path::new("/r/bills.toml"),
+            "recurring = true\nsticky = true\npending = '''\n* * 1 * *  Rent\nR/2026-12-01/P1M  Internet\nmon  x  y\n'''\n"
+                .to_owned(),
+        );
+        let record = Record::of(&topic.path);
+        let now = at("2026-11-06T09:00");
+        let colored = schedule(&topic, &record, &now, Colors::Ansi);
+        let lines: Vec<&str> = colored.lines().collect();
+        assert!(
+            lines[0].starts_with("\x1b[1mbills.toml\x1b[0m \x1b[2m— recurring, sticky"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("  \x1b[1;31mRent\x1b[0m      monthly, on the 1st"),
+            "overdue: {}",
+            lines[1]
+        );
+        assert!(lines[2].trim_start().starts_with("\x1b[2mnext: "), "{}", lines[2]);
+        assert_eq!(lines[3], "  Internet  monthly, from Tue 2026-12-01", "not due: no colour");
+        assert_eq!(*lines.last().unwrap(), format!("  \x1b[31m{}\x1b[0m", topic.problems[0]));
+        let plain = schedule(&topic, &record, &now, Colors::Plain);
+        assert_eq!(console_free(&colored), plain);
+        assert!(plain.starts_with("bills.toml — recurring, sticky"), "{plain}");
+    }
+
+    /// `text` without its colour codes.
+    fn console_free(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find('\x1b') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            rest = &rest[rest.find('m').map_or(rest.len(), |end| end + 1)..];
+        }
+        out + rest
+    }
+
+    /// The marking form notes a reminder with when it comes — and, only while it is due, coming
+    /// within its notice or overdue, how it stands.
+    #[test]
+    fn a_mark_note_is_the_timing_then_the_state_while_due() {
+        let now = at("2026-11-06T09:00");
+        let rent = Timing::parse("* * 1 * *", true).unwrap();
+        let overdue = due::State::Overdue(rent.around(&now).0.unwrap());
+        assert_eq!(
+            mark_note(&rent, &overdue, &now),
+            "monthly, on the 1st · overdue since Sun 2026-11-01"
+        );
+        assert_eq!(mark_note(&rent, &due::State::Quiet, &now), "monthly, on the 1st");
+        assert_eq!(mark_note(&Timing::None, &due::State::Pending, &now), "whenever");
+        let once = Timing::parse("2026-11-20 10:30", false).unwrap();
+        assert_eq!(mark_note(&once, &due::State::Quiet, &now), "on Fri 2026-11-20 at 10:30");
     }
 
     /// A file's problems are told briefly where the reminders print: the first, and a count.

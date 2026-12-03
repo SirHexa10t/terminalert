@@ -46,7 +46,7 @@ before: subject, Task, Deadline — the `.done` files still read entries written
    until Tuesday — while dates further apart than the notice (`last`, a week ahead) are as before.
 4. **Chores — reminders without a timing — have `-` in its place**, and belong to to-do files:
    pending until done.
-5. **Timings**: a date — `2026-11-20` once, `04-12` every year — and for anything else cron, an
+5. **Timings**: a date — `2026-11-20` once, `04-12` yearly — and for anything else cron, an
    existing system rather than one of our own: `* * 9 2-12/2 *` is the 9th of every second month,
    from February. Cron as crontab writes it — five fields, minute first — with `* *` for the time
    meaning all day (`* * 1 * *`), and a time otherwise (`30 9 1 * *`). A few short forms stay:
@@ -55,7 +55,9 @@ before: subject, Task, Deadline — the `.done` files still read entries written
    cron can't say — every 4 years, every other week — is ISO 8601's repeat, another existing
    system (decided 2026-11-10): `R/2028-07-14/P4Y`, a first date and a period of whole years,
    months, weeks or days, each date counted from the first so that a month's end doesn't drift.
-   After a date, a short form or a repeat, a time may follow (`2026-11-20 10:30`, `mon 18:00`). Recurring files take repeating timings — a
+   After a date, a short form or a repeat, a time may follow (`2026-11-20 10:30`, `mon 18:00`);
+   00:00 — or cron's `0 0` — is the whole day, as no time is (the developer's call, 2026-12-03:
+   a reminder at a midnight moment passed as its day began, never due today). Recurring files take repeating timings — a
    full date there repeats every year — and to-do files take full dates, or `-`. `template.toml`
    specifies cron's usages in detail, and the examples make the order unmistakable (month before
    day), as sequencer's `example_profile.toml` teaches its format.
@@ -129,9 +131,17 @@ before: subject, Task, Deadline — the `.done` files still read entries written
     files, each commented to teach writing such a file, not how terminalert works. Both are to
     double as the parser's tests, as sequencer's reference does.
 16. **A topic's schedule, in words**: a command prints a topic's whole schedule, each timing
-    spelled out — "the 9th of February, April, June…" — so the user can make sure it says what
+    spelled out — "in even-months, on every 9th" — so the user can make sure it says what
     they meant. An idea with it: it is also where a timing that can't be read gets reported, as
-    sequencer's `profile-check` reports a profile's problems.
+    sequencer's `profile-check` reports a profile's problems. Coloured (2026-12-03): the file's name
+    bold and its settings dim; each reminder's name in its alert's colour — overdue, due today,
+    coming within its notice — and plain otherwise; the next dates dim; problems red. Worded
+    (the developer's wording, 2026-12-03) how often first — "daily", "weekly, on Monday", "monthly,
+    on the 15th", "yearly, on March 1st", "every 2 weeks, from …" — a date once "on <date>", with
+    no "once,"; dates year first, everywhere: "Fri 2026-11-20"; several months shortened, `/`
+    between, a day each of theirs — "in Jan/Apr/Jul/Oct, on every 15th" — a quarter's three as "Q1"
+    to "Q4", the six odd or even ones as "uneven-months" or "even-months"; several weekdays
+    likewise, "weekly, on Mon/Thu"; a time only when it isn't 00:00.
 17. **The years since a date** (decided 2026-11-10): in a yearly cycle — memorials, birthdays,
     national holidays, anniversaries: `recurring = true` and `sticky = false`, every timing one
     day of the year (`04-12`, `1990-04-12`, or cron naming one day a year), and no date written
@@ -219,6 +229,13 @@ You have 2 pending reminders for bills (1 overdue), 5 for housefix and 3 for org
   then *done* or *skipped*. In a recurring file that handles this round; in a to-do file the
   reminder moves to its `.done` file. A recurring reminder can also be taken out *for good*: it
   moves there too.
+- **The marking form** (the developer's layout, 2026-12-03): *Mark as* first, on done; then a
+  section per topic that folds away, titled with its name and how many reminders it has —
+  `house-setups (11)`, no `.toml`; each reminder noted with when it comes ("weekly, on Monday",
+  "on Fri 2026-11-20", "whenever" for a chore) and, while it is due, coming within its
+  notice or overdue, how it stands ("· today"); last, *Recurring reminders* — this round, or for
+  good — as a radio, not a box: Ctrl+A ticks every box in a form, and must not take recurring
+  reminders out with the rest.
 - **Undo**: pick what was marked — a handled round, or a finished reminder — to put it back.
 
 ## Open questions
@@ -285,7 +302,11 @@ Proposed with the plan and not objected to, these are in the code:
    dropped; "Nothing due within …" when asked, `--quiet` at a shell's start.
 9. **Done — editing a topic's file** (2026-11-16): requirement 18 — built with bashrs on the
    local path, both back on git sources for the push.
-10. **Next, with the developer**: the schedule grouped by when reminders come — today, 3 days,
+10. **Done — the marking form's layout, the schedule's colours, `--color`** (2026-12-03): `show`
+    and `schedule` take `--color auto|always|never`, for bashrs's sourcefile, which captures what
+    `show` says to end its last line with its own words — the schedule's key — when it says
+    anything. Then the wording (requirement 16) and 00:00 as the whole day (requirement 5).
+11. **Next, with the developer**: the schedule grouped by when reminders come — today, 3 days,
     1 week, 1 month, 3 months, 1 year, then the rest — each group by urgency, then by date; and
     the alerts' look.
 
@@ -304,8 +325,8 @@ Every name is a working name, each in one place:
 ### Found on the way (2026-11-06)
 
 - **croner's own wording can't be the schedule's**: its `describe()` says "in every 2 months" for
-  `*/2` and `2-12/2` alike. The schedule names the months instead ("the 9th of February, April,
-  June…"), from croner's own reading of the pattern.
+  `*/2` and `2-12/2` alike. The schedule names the months instead ("in even-months, on every 9th";
+  "in Jan/Apr/Jul/Oct, on every 15th"), from croner's own reading of the pattern.
 - **croner reads more than crontab**: `L`, `W`, `#`, `?`, a seconds field, the `@daily` words.
   terminalert refuses them, as cron as crontab writes it; `last` is the short form for `L`.
 - **A table between `"""` marks is read, but not edited**: a backslash there is an escape, so its
@@ -339,12 +360,17 @@ Every name is a working name, each in one place:
 - **A cron row overriding its file's `recurring`** (2026-11-10) — a recurring file's rows already
   set their own rhythm (monthly rent beside every-2-months water); a repeating row goes in a
   recurring file, and a to-do file's rows all leave it when marked.
-- **Cron's `@daily`-style words** — `@daily` is `0 0 * * *` (crontab(5)), one moment at midnight,
-  not the whole day: a reminder there would pass as its day begins. `daily` says the whole day.
+- **Cron's `@daily`-style words** — `daily` says it, and cron's five fields the rest: no third way.
+  (Rejected first because `@daily` is `0 0 * * *`, a moment at midnight; since 2026-12-03 midnight is
+  the whole day, as no time is.)
 - **"subject", "Task", "Deadline"** (2026-11-10) — a birthday isn't a task, nor its date a
   deadline. Weighed with them: list (Apple Reminders' and Microsoft To Do's word, but it clashes
   with the `list` command), category; item, entry, what, matter, memo; When (the output's).
 - **Snooze.**
+- **The schedule's key said by terminalert** (2026-12-03): "Press ALT+R to view schedule!" is
+  bashrs's — its sourcefile prints it after the reminders — and never `remind`'s.
+- **`CLICOLOR_FORCE`** for colours into a pipe (2026-12-03) — `--color`, as `ls`, `grep` and `git`
+  take it.
 
 ## Later
 
