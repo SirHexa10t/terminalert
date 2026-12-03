@@ -8,8 +8,9 @@ use jiff::Zoned;
 use jiff::civil::{Date, Time};
 use jiff::fmt::friendly::{Designator, Spacing, SpanPrinter};
 
-use crate::done::{Entry, Record};
+use crate::done::{Entry, How, Record};
 use crate::due::{self, Alert, Count, Due, State};
+use crate::settings::{self, Urgency};
 use crate::timing::{Occurrence, Repeat, Timing};
 use crate::topic::Topic;
 use crate::words;
@@ -21,11 +22,24 @@ pub enum Colors {
     Ansi,
 }
 
-/// The colours: what is due today, what is coming, and what is overdue, each its own.
-const TODAY: &str = "\x1b[1;33m";
-const UPCOMING: &str = "\x1b[36m";
-const OVERDUE: &str = "\x1b[1;31m";
+/// The colours a reminder's state is told in — one palette for the alerts, the schedule and the
+/// marking form (the developer's, 2026-12-03): overdue black on red, due today red, coming within
+/// its notice orange — yellow when its topic's urgency is below 3 (whenever, can-wait); and a
+/// quiet reminder's dates green, its name left plain. Orange is 256-colour's 208: the 16 colours
+/// have none.
+const OVERDUE: &str = "\x1b[30;41m";
+const TODAY: &str = "\x1b[1;31m";
+const UPCOMING: &str = "\x1b[38;5;208m";
+const UPCOMING_LOW: &str = "\x1b[93m";
+const QUIET: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
+
+/// A mark's status colours: a reminder finished bright — done green, skipped yellow — and a
+/// recurring reminder's round in the darker shades, as the terminal's own palette has them.
+const DONE: &str = "\x1b[92m";
+const SKIPPED: &str = "\x1b[93m";
+const HANDLED: &str = "\x1b[32m";
+const POSTPONED: &str = "\x1b[33m";
 
 /// The schedule's: a file's name, what is said beside it (its settings, the next dates), and a
 /// problem in it — plain red, apart from an overdue reminder's bold red.
@@ -41,14 +55,65 @@ impl Colors {
         }
     }
 
-    fn state(self, state: &State, text: &str) -> String {
-        match state {
-            State::Today(_) => self.paint(TODAY, text),
-            State::Upcoming(_) => self.paint(UPCOMING, text),
-            State::Overdue(_) => self.paint(OVERDUE, text),
-            State::Quiet | State::Pending => text.to_owned(),
+    fn state(self, state: &State, urgency: Urgency, text: &str) -> String {
+        match state_colour(state, urgency) {
+            Some(colour) => self.paint(colour, text),
+            None => text.to_owned(),
         }
     }
+
+    /// `text` with its dates — its [`date_word`]s — in `state`'s colour, a quiet reminder's in
+    /// green; the rest as written.
+    fn dates(self, state: &State, urgency: Urgency, text: &str) -> String {
+        let color = match (state_colour(state, urgency), state) {
+            (Some(colour), _) => colour,
+            (None, State::Quiet) => QUIET,
+            (None, _) => return text.to_owned(),
+        };
+        let mut out = String::new();
+        let mut word = String::new();
+        let flush = |word: &mut String, out: &mut String| {
+            let taken = std::mem::take(word);
+            *out += &if date_word(&taken) { self.paint(color, &taken) } else { taken };
+        };
+        for ch in text.chars() {
+            if ch.is_alphanumeric() || "-:/_".contains(ch) {
+                word.push(ch);
+            } else {
+                flush(&mut word, &mut out);
+                out.push(ch);
+            }
+        }
+        flush(&mut word, &mut out);
+        out
+    }
+}
+
+/// The colour a reminder in `state` is told in, its topic's `urgency` choosing the shade of coming
+/// within its notice; none for a quiet reminder or a chore.
+fn state_colour(state: &State, urgency: Urgency) -> Option<&'static str> {
+    match state {
+        State::Overdue(_) => Some(OVERDUE),
+        State::Today(_) => Some(TODAY),
+        State::Upcoming(_) if urgency.level() < 3 => Some(UPCOMING_LOW),
+        State::Upcoming(_) => Some(UPCOMING),
+        State::Quiet | State::Pending => None,
+    }
+}
+
+/// Whether `word` is a date, or part of one, as terminalert writes them: anything starting with a
+/// digit — "15th", "2026-11-20", "18:00", the 4 of "in 4 days" — a weekday's or a month's name,
+/// in full or three letters, alone or `/`-joined ("Mon/Thu"), a quarter ("Q2"), or the six odd or
+/// even months.
+fn date_word(word: &str) -> bool {
+    let named = |part: &str| {
+        let full_or_short = |name: &str| part == name || part == &name[..3];
+        words::WEEKDAYS.iter().any(|(_, name)| full_or_short(name))
+            || words::MONTHS.iter().any(|name| full_or_short(name))
+    };
+    word.starts_with(|ch: char| ch.is_ascii_digit())
+        || matches!(word, "Q1" | "Q2" | "Q3" | "Q4" | "uneven-months" | "even-months")
+        || (!word.is_empty() && word.split('/').all(named))
 }
 
 /// The alerts: one listed reminder as a sentence, several as a table with headers — then the
@@ -58,7 +123,8 @@ pub fn alerts(due: &Due, now: &Zoned, colors: Colors) -> String {
     match due.listed.as_slice() {
         [] => {}
         [one] => {
-            let when = colors.state(&one.state, &sentence_when(&one.state, now));
+            let urgency = one.topic.settings.urgency;
+            let when = colors.state(&one.state, urgency, &sentence_when(&one.state, now));
             let note =
                 one.reminder.note.as_ref().map(|note| format!(" — {note}")).unwrap_or_default();
             writeln!(out, "{when}: {}:{}{note}", one.topic.name, what(one)).unwrap();
@@ -104,10 +170,12 @@ fn counts(counted: &[Count], colors: Colors) -> String {
     list(&parts)
 }
 
-/// A reminders table's row: its cells, the state colouring the first.
+/// A reminders table's row: its cells, the state colouring the first — in its topic's urgency's
+/// shade.
 struct Row {
     cells: Vec<String>,
     state: State,
+    urgency: Urgency,
 }
 
 impl Row {
@@ -119,7 +187,7 @@ impl Row {
         if has_notes {
             cells.push(words::COLUMN_NOTE.to_owned());
         }
-        Row { cells, state: State::Quiet }
+        Row { cells, state: State::Quiet, urgency: settings::defaults().urgency }
     }
 
     fn of(alert: &Alert, now: &Zoned, has_notes: bool) -> Row {
@@ -127,7 +195,7 @@ impl Row {
         if has_notes {
             cells.push(alert.reminder.note.clone().unwrap_or_default());
         }
-        Row { cells, state: alert.state.clone() }
+        Row { cells, state: alert.state.clone(), urgency: alert.topic.settings.urgency }
     }
 }
 
@@ -153,7 +221,7 @@ fn table(rows: &[Row], colors: Colors) -> String {
             .enumerate()
             .map(|(column, (cell, width))| {
                 let padded = format!("{cell:<width$}");
-                if column == 0 { colors.state(&row.state, &padded) } else { padded }
+                if column == 0 { colors.state(&row.state, row.urgency, &padded) } else { padded }
             })
             .collect();
         writeln!(out, "{}", cells.join("  ").trim_end()).unwrap();
@@ -209,9 +277,10 @@ fn days_until(at: &Occurrence, now: &Zoned) -> i32 {
     now.date().until(at.start.date()).map(|span| span.get_days()).unwrap_or(0)
 }
 
-/// A topic's schedule: its settings, each reminder's timing in words with its next dates, and
-/// every problem in its file. Coloured, the file's name is bold and its settings dim; a
-/// reminder's name has its alert's colour — overdue, due today, or coming within its notice — its
+/// A topic's schedule: its settings, each reminder's timing in words with its next dates — none
+/// for a date that comes once — and every problem in its file. Coloured, the file's name is bold
+/// and its settings dim; a reminder's name has its alert's colour — overdue, due today, or coming
+/// within its notice — and so have the dates in its timing, green when it is none of those; its
 /// next dates are dim, and the file's problems red.
 pub fn schedule(topic: &Topic, record: &Record, now: &Zoned, colors: Colors) -> String {
     let settings = &topic.settings;
@@ -232,14 +301,19 @@ pub fn schedule(topic: &Topic, record: &Record, now: &Zoned, colors: Colors) -> 
         let state = due::state(reminder, settings, record.round(&reminder.what), now);
         // Padded by the name's own width: colour codes take no column.
         let pad = " ".repeat(width - reminder.what.chars().count());
-        let name = colors.state(&state, &reminder.what);
-        writeln!(out, "  {name}{pad}  {}", describe(&reminder.timing)).unwrap();
-        let next: Vec<String> = reminder
-            .timing
-            .upcoming(now, 3)
-            .iter()
-            .map(|at| date_words(at.start.date()) + &at_time(at))
-            .collect();
+        let name = colors.state(&state, settings.urgency, &reminder.what);
+        let timing = colors.dates(&state, settings.urgency, &describe(&reminder.timing));
+        writeln!(out, "  {name}{pad}  {timing}").unwrap();
+        // A date that comes once says it already: its next date would be the same.
+        let next: Vec<String> = match reminder.timing {
+            Timing::Once { .. } => Vec::new(),
+            _ => reminder
+                .timing
+                .upcoming(now, 3)
+                .iter()
+                .map(|at| date_words(at.start.date()) + &at_time(at))
+                .collect(),
+        };
         if !next.is_empty() {
             let next = colors.paint(DIM, &format!("next: {}", next.join(", ")));
             writeln!(out, "  {:<width$}  {next}", "").unwrap();
@@ -319,34 +393,99 @@ pub fn made(path: &Path) -> String {
     format!("Made {} from the template.", path.display())
 }
 
-/// What a mark did: "Marked bills:Rent done — the round of Sun 2026-11-01."
+/// A mark's status (the developer's words, 2026-12-03): a reminder finished — out of its file, a
+/// to-do or a recurring one for good — "done" or "skipped"; a recurring reminder's round "handled"
+/// or "postponed". The marking form still asks only done or skipped.
+pub fn status(entry: &Entry) -> &'static str {
+    status_and_colour(entry).0
+}
+
+/// A mark's [`status`], and the colour it is told in.
+fn status_and_colour(entry: &Entry) -> (&'static str, &'static str) {
+    match (entry.is_round(), entry.how) {
+        (false, How::Done) => (words::DONE, DONE),
+        (false, How::Skipped) => (words::SKIPPED, SKIPPED),
+        (true, How::Done) => (words::HANDLED, HANDLED),
+        (true, How::Skipped) => (words::POSTPONED, POSTPONED),
+    }
+}
+
+/// What a mark did: "Marked bills:Rent handled — the round of Sun 2026-11-01."
 pub fn marked(topic: &str, entry: &Entry) -> String {
     let round = match (&entry.row, &entry.due) {
         (None, Some(key)) => format!(" — the round of {}", key_words(key)),
         (Some(_), _) => " — taken out of its file, kept in its record".to_owned(),
         (None, None) => String::new(),
     };
-    format!("Marked {topic}:{} {}{round}.", entry.reminder, entry.how.word())
+    format!("Marked {topic}:{} {}{round}.", entry.reminder, status(entry))
 }
 
-/// What an undo did: "Undid bills:Rent, done on Fri 2026-11-06 at 09:00."
+/// What an undo did: "Undid bills:Rent, handled on Fri 2026-11-06 at 09:00."
 pub fn undone(topic: &str, entry: &Entry) -> String {
     let back = if entry.row.is_some() { " — back in its file" } else { "" };
     format!(
         "Undid {topic}:{}, {} {}{back}.",
         entry.reminder,
-        entry.how.word(),
+        status(entry),
         marked_words(&entry.marked)
     )
 }
 
-/// A mark in an undo form: "Rent — done on Fri 2026-11-06 at 09:00, the round of Sun 2026-11-01".
-pub fn entry_label(entry: &Entry) -> String {
-    let round = match (&entry.row, &entry.due) {
-        (None, Some(key)) => format!(", the round of {}", key_words(key)),
-        _ => String::new(),
-    };
-    format!("{} — {} {}{round}", entry.reminder, entry.how.word(), marked_words(&entry.marked))
+/// The done view's columns after a mark's reminder: the date it was for — "(due Thu 2026-12-04)",
+/// nothing for a chore — its [`status`], coloured, and when it was marked, "2026-12-03_05:57".
+/// The first two padded to `widths`, by their words alone: colour takes no column.
+pub fn mark_columns(entry: &Entry, widths: [usize; 2], colors: Colors) -> String {
+    let [due, _, marked] = mark_cells(entry);
+    let pad = |text: &str, width: usize| " ".repeat(width.saturating_sub(text.chars().count()));
+    let (status_word, color) = status_and_colour(entry);
+    // No due date anywhere — chores alone — and the column isn't there at all, gap included.
+    let due =
+        if widths[0] == 0 { String::new() } else { format!("{due}{}  ", pad(&due, widths[0])) };
+    format!("{due}{}{}  {marked}", colors.paint(color, status_word), pad(status_word, widths[1]))
+}
+
+/// The widths [`mark_columns`] pads to, for `entries` to line up.
+pub fn mark_widths<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> [usize; 2] {
+    entries.into_iter().fold([0, 0], |[due, status_word], entry| {
+        let [this_due, this_status, _] = mark_cells(entry);
+        [due.max(this_due.chars().count()), status_word.max(this_status.chars().count())]
+    })
+}
+
+/// A mark's cells, uncoloured: its due date, its status, and when it was marked.
+fn mark_cells(entry: &Entry) -> [String; 3] {
+    let due = entry.due.as_deref().map(|key| format!("(due {})", key_words(key)));
+    let marked = entry
+        .marked
+        .parse::<Zoned>()
+        .map_or_else(|_| entry.marked.clone(), |at| at.strftime("%Y-%m-%d_%H:%M").to_string());
+    [due.unwrap_or_default(), status(entry).to_owned(), marked]
+}
+
+/// The done view, printed: each topic that has marks, its name bold with how many, then its marks,
+/// latest first — the reminder, then [`mark_columns`] — every column lined up through the list.
+pub fn done_list(shelf: &[(Topic, Record)], colors: Colors) -> String {
+    let marked: Vec<(&Topic, Vec<&Entry>)> = shelf
+        .iter()
+        .map(|(topic, record)| (topic, record.entries.iter().rev().collect::<Vec<_>>()))
+        .filter(|(_, entries)| !entries.is_empty())
+        .collect();
+    if marked.is_empty() {
+        return "Nothing marked yet.\n".to_owned();
+    }
+    let all = || marked.iter().flat_map(|(_, entries)| entries.iter().copied());
+    let widths = mark_widths(all());
+    let name_width = all().map(|entry| entry.reminder.chars().count()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (topic, entries) in &marked {
+        writeln!(out, "{}", colors.paint(BOLD, &format!("{} ({})", topic.name, entries.len())))
+            .unwrap();
+        for entry in entries {
+            let columns = mark_columns(entry, widths, colors);
+            writeln!(out, "  {:<name_width$}  {columns}", entry.reminder).unwrap();
+        }
+    }
+    out
 }
 
 /// When a mark was made, in words: "on Fri 2026-11-06 at 09:00".
@@ -396,14 +535,22 @@ fn comes(timing: &Timing) -> String {
 
 /// A reminder's note in the marking form: when it comes — "weekly, on Monday", "on Fri
 /// 2026-11-20", "whenever" for a chore — then, while it is due, coming within its notice or
-/// overdue, how it stands: "weekly, on Monday · today".
-pub(crate) fn mark_note(timing: &Timing, state: &State, now: &Zoned) -> String {
-    match state {
+/// overdue, how it stands: "weekly, on Monday · today". Coloured, its dates take the state's
+/// colour, as the schedule's do.
+pub(crate) fn mark_note(
+    timing: &Timing,
+    state: &State,
+    urgency: Urgency,
+    now: &Zoned,
+    colors: Colors,
+) -> String {
+    let note = match state {
         State::Today(_) | State::Upcoming(_) | State::Overdue(_) => {
             format!("{} · {}", comes(timing), table_when(state, now))
         }
         State::Quiet | State::Pending => comes(timing),
-    }
+    };
+    colors.dates(state, urgency, &note)
 }
 
 /// A repeat's period in words, how often first: one unit once is its adverb — "yearly",
@@ -703,11 +850,11 @@ mod tests {
         };
         assert_eq!(
             marked("bills", &entry("2026-11-01")),
-            "Marked bills:Rent done — the round of Sun 2026-11-01."
+            "Marked bills:Rent handled — the round of Sun 2026-11-01."
         );
         assert_eq!(
             marked("bills", &entry("2026-11-01T09:30")),
-            "Marked bills:Rent done — the round of Sun 2026-11-01 at 09:30."
+            "Marked bills:Rent handled — the round of Sun 2026-11-01 at 09:30."
         );
     }
 
@@ -763,13 +910,14 @@ mod tests {
         let colored = alerts(&due::due(&shelf, &now), &now, Colors::Ansi);
         assert_eq!(
             colored,
-            "You have 1 pending reminder for bills (\x1b[1;31m1 overdue\x1b[0m).\n"
+            "You have 1 pending reminder for bills (\x1b[30;41m1 overdue\x1b[0m).\n"
         );
     }
 
     /// Coloured, a schedule's file name is bold and its settings dim, each reminder's name in its
-    /// alert's colour — none for one not yet due — its next dates dim, the file's problems red;
-    /// plain, it is the same words, laid out the same.
+    /// alert's colour — none for one not yet due — and its timing's dates in that colour, green
+    /// for one not yet due; its next dates dim, the file's problems red; plain, it is the same
+    /// words, laid out the same.
     #[test]
     fn a_schedule_colours_its_parts_and_names_by_state() {
         let topic = Topic::parse(
@@ -786,13 +934,19 @@ mod tests {
             "{}",
             lines[0]
         );
-        assert!(
-            lines[1].starts_with("  \x1b[1;31mRent\x1b[0m      monthly, on the 1st"),
-            "overdue: {}",
-            lines[1]
+        let late = |text: &str| format!("\x1b[30;41m{text}\x1b[0m");
+        assert_eq!(
+            lines[1],
+            format!("  {}      monthly, on the {}", late("Rent"), late("1st")),
+            "overdue"
         );
         assert!(lines[2].trim_start().starts_with("\x1b[2mnext: "), "{}", lines[2]);
-        assert_eq!(lines[3], "  Internet  monthly, from Tue 2026-12-01", "not due: no colour");
+        let quiet = |text: &str| format!("\x1b[32m{text}\x1b[0m");
+        assert_eq!(
+            lines[3],
+            format!("  Internet  monthly, from {} {}", quiet("Tue"), quiet("2026-12-01")),
+            "not due: its name plain, its dates green"
+        );
         assert_eq!(*lines.last().unwrap(), format!("  \x1b[31m{}\x1b[0m", topic.problems[0]));
         let plain = schedule(&topic, &record, &now, Colors::Plain);
         assert_eq!(console_free(&colored), plain);
@@ -819,13 +973,171 @@ mod tests {
         let rent = Timing::parse("* * 1 * *", true).unwrap();
         let overdue = due::State::Overdue(rent.around(&now).0.unwrap());
         assert_eq!(
-            mark_note(&rent, &overdue, &now),
+            mark_note(&rent, &overdue, Urgency::new(3).unwrap(), &now, Colors::Plain),
             "monthly, on the 1st · overdue since Sun 2026-11-01"
         );
-        assert_eq!(mark_note(&rent, &due::State::Quiet, &now), "monthly, on the 1st");
-        assert_eq!(mark_note(&Timing::None, &due::State::Pending, &now), "whenever");
+        assert_eq!(
+            mark_note(&rent, &due::State::Quiet, Urgency::new(3).unwrap(), &now, Colors::Plain),
+            "monthly, on the 1st"
+        );
+        assert_eq!(
+            mark_note(
+                &Timing::None,
+                &due::State::Pending,
+                Urgency::new(3).unwrap(),
+                &now,
+                Colors::Plain
+            ),
+            "whenever"
+        );
         let once = Timing::parse("2026-11-20 10:30", false).unwrap();
-        assert_eq!(mark_note(&once, &due::State::Quiet, &now), "on Fri 2026-11-20 at 10:30");
+        assert_eq!(
+            mark_note(&once, &due::State::Quiet, Urgency::new(3).unwrap(), &now, Colors::Plain),
+            "on Fri 2026-11-20 at 10:30"
+        );
+    }
+
+    /// A date that comes once has no "next:" line — it would only say that date again — while a
+    /// full date in a recurring file, which comes yearly, keeps its next three.
+    #[test]
+    fn a_date_that_comes_once_has_no_next_line() {
+        let now = at("2026-11-06T09:00");
+        let schedule_of = |text: &str| {
+            let topic = Topic::parse(Path::new("/r/t.toml"), text.to_owned());
+            let record = Record::of(&topic.path);
+            schedule(&topic, &record, &now, Colors::Plain)
+        };
+        let once = schedule_of("pending = '''\n2026-12-20  Paint the fence\n'''\n");
+        assert!(
+            once.contains("Paint the fence  on Sun 2026-12-20\n") && !once.contains("next:"),
+            "{once}"
+        );
+        let yearly = schedule_of("recurring = true\npending = '''\n2026-12-20  Concert\n'''\n");
+        assert!(
+            yearly.contains("next: Sun 2026-12-20, Mon 2027-12-20, Wed 2028-12-20"),
+            "{yearly}"
+        );
+    }
+
+    /// A date is anything starting with a digit, a weekday's or a month's name — full, three
+    /// letters, `/`-joined — a quarter, or the six odd or even months; the words around them are not.
+    #[test]
+    fn dates_are_told_from_the_words_around_them() {
+        for word in [
+            "15th",
+            "2026-11-20",
+            "18:00",
+            "4",
+            "Q2",
+            "uneven-months",
+            "even-months",
+            "Jan/Apr/Oct",
+            "Mon/Thu",
+            "Monday",
+            "May",
+            "Sun",
+        ] {
+            assert!(date_word(word), "{word}");
+        }
+        for word in [
+            "monthly", "on", "the", "every", "today", "last", "day", "weeks", "Q5", "Mond", "",
+            "since",
+        ] {
+            assert!(!date_word(word), "{word}");
+        }
+    }
+
+    /// Coloured, only the dates of a timing take its state's colour — green for a quiet one, none
+    /// for a chore — and the rest stays as written; plain, nothing changes.
+    #[test]
+    fn dates_take_the_state_s_colour() {
+        let at = |text: &str| at(text);
+        let soon = State::Upcoming(
+            Timing::parse("mon 18:00", true).unwrap().around(&at("2026-11-06T09:00")).1.unwrap(),
+        );
+        let urgent = Urgency::new(3).unwrap();
+        let orange = |text: &str| format!("\x1b[38;5;208m{text}\x1b[0m");
+        assert_eq!(
+            Colors::Ansi.dates(&soon, urgent, "weekly, on Mon/Thu, at 18:00 · in 4 days"),
+            format!(
+                "weekly, on {}, at {} · in {} days",
+                orange("Mon/Thu"),
+                orange("18:00"),
+                orange("4")
+            )
+        );
+        assert_eq!(
+            Colors::Ansi.dates(&State::Quiet, urgent, "in Q2, on every 15th"),
+            "in \x1b[32mQ2\x1b[0m, on every \x1b[32m15th\x1b[0m"
+        );
+        assert_eq!(Colors::Ansi.dates(&State::Pending, urgent, "whenever"), "whenever");
+        assert_eq!(Colors::Plain.dates(&soon, urgent, "on Fri 2026-11-20"), "on Fri 2026-11-20");
+    }
+
+    /// Coming within its notice is orange when its topic's urgency is 3 or more — soon, pressing,
+    /// ASAP — and yellow below (whenever, can-wait): in the alerts, the schedule and the form's
+    /// notes alike. Due today and overdue don't depend on it.
+    #[test]
+    fn within_notice_is_yellow_below_urgency_3() {
+        let now = at("2026-11-06T09:00");
+        let shelf = |urgency: u8| {
+            let text = format!("urgency = {urgency}\npending = '''\n2026-11-07  Dentist\n'''\n");
+            let topic = Topic::parse(Path::new("/r/appointments.toml"), text);
+            let record = Record::of(&topic.path);
+            [(topic, record)]
+        };
+        let (orange, yellow) = ("\x1b[38;5;208m", "\x1b[93m");
+        for (urgency, colour) in [(1, yellow), (2, yellow), (3, orange), (5, orange)] {
+            let shelf = shelf(urgency);
+            let said = alerts(&due::due(&shelf, &now), &now, Colors::Ansi);
+            assert_eq!(said, format!("{colour}Upcoming in 1 day\x1b[0m: appointments:Dentist\n"));
+            let (topic, record) = &shelf[0];
+            let listed = schedule(topic, record, &now, Colors::Ansi);
+            assert!(
+                listed.contains(&format!("  {colour}Dentist\x1b[0m  on ")),
+                "{urgency}: {listed}"
+            );
+            let state = due::state(&topic.reminders[0], &topic.settings, None, &now);
+            let urgency = topic.settings.urgency;
+            let note = mark_note(&topic.reminders[0].timing, &state, urgency, &now, Colors::Ansi);
+            assert!(note.contains(&format!("{colour}2026-11-07\x1b[0m")), "{note}");
+        }
+        let today =
+            State::Today(Timing::parse("2026-11-06", false).unwrap().around(&now).0.unwrap());
+        let calm = Urgency::new(1).unwrap();
+        assert_eq!(Colors::Ansi.state(&today, calm, "Due today"), "\x1b[1;31mDue today\x1b[0m");
+    }
+
+    /// A mark is final when it took its reminder out of its file — done or skipped — and a
+    /// recurring reminder's round otherwise: handled or postponed.
+    #[test]
+    fn a_mark_s_status_says_final_or_round() {
+        let entry = |how, row: Option<&str>| Entry {
+            reminder: "Rent".into(),
+            marked: "2026-11-02T10:15:00+00:00[UTC]".into(),
+            how,
+            due: Some("2026-11-01".into()),
+            row: row.map(str::to_owned),
+        };
+        let statuses: Vec<&str> = [
+            (How::Done, Some("1st  Rent")),
+            (How::Skipped, Some("1st  Rent")),
+            (How::Done, None),
+            (How::Skipped, None),
+        ]
+        .into_iter()
+        .map(|(how, row)| status(&entry(how, row)))
+        .collect();
+        assert_eq!(statuses, ["done", "skipped", "handled", "postponed"]);
+        assert_eq!(
+            marked("bills", &entry(How::Skipped, Some("1st  Rent"))),
+            "Marked bills:Rent skipped — taken out of its file, kept in its record."
+        );
+        let widths = mark_widths([&entry(How::Done, None), &entry(How::Skipped, None)]);
+        assert_eq!(
+            mark_columns(&entry(How::Done, None), widths, Colors::Plain),
+            "(due Sun 2026-11-01)  handled    2026-11-02_10:15"
+        );
     }
 
     /// A file's problems are told briefly where the reminders print: the first, and a count.

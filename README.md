@@ -11,8 +11,9 @@ coming up, what's due today, and what is still waiting to be done.
   `20th`, `last`), an ISO 8601 repeat (`R/2028-07-14/P4Y`, every 4 years) or cron.
 - **What is due, at a glance**: reminders coming up and due today, listed; chores and must-do
   reminders counted per topic, overdue ones marked.
-- **Mark reminders done or skipped**, in a form or by name, and undo it. Nothing is deleted: a
-  finished reminder moves to its topic's `.done` file.
+- **Mark reminders done or skipped**, in a form or by name. Nothing is deleted: a finished
+  reminder moves to its topic's `.done` file — and `done` lists what was marked (a recurring
+  reminder's round as handled or postponed), to undo any of it.
 - **New topics in a few lines**, every setting shown at its default; any topic's file opened in
   your editor, its problems told once you close it.
 - **Schedules in words**, with their next dates — coloured by what is due — so you can check a
@@ -54,7 +55,7 @@ terminalert                             # what is due (the same as `terminalert 
 terminalert schedule birthday           # each timing in words, with its next dates
 terminalert mark                        # mark reminders done or skipped, in a form
 terminalert mark routine "Water the plants" --skipped   # or by name
-terminalert undo                        # take a mark back
+terminalert done                        # what was marked: tick to undo (listed when piped)
 terminalert edit                        # open a topic's file in $EDITOR — or make a new one
 ```
 
@@ -84,7 +85,7 @@ birthday.toml — recurring, not sticky, notice 1 week, urgency 3 (soon)
            next: Wed 2027-11-03, Fri 2028-11-03, Sat 2029-11-03
 ```
 
-bashrs carries terminalert as `remind`, `remind_mark`, `remind_undo`, `remind_schedule` and
+bashrs carries terminalert as `remind`, `remind_mark`, `remind_done`, `remind_schedule` and
 `remind_edit`, over `~/.bashrs/user-custom/terminalert/`, and shows what is due as a terminal
 opens.
 

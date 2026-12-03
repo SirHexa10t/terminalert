@@ -50,10 +50,16 @@ pub const MONTHS: [&str; 12] = [
 /// "pressing".
 pub const URGENCY: [&str; 5] = ["whenever", "can-wait", "soon", "pressing", "ASAP"];
 
-/// How a reminder was marked: done, or skipped.
+/// How a reminder was marked: done, or skipped — the marking form's words, and a finished
+/// reminder's status in the done view.
 pub const DONE: &str = "done";
 /// See [`DONE`].
 pub const SKIPPED: &str = "skipped";
+/// A recurring reminder's round, marked done or skipped, as the done view and the marks' messages
+/// say it: the reminder stays, only its round is.
+pub const HANDLED: &str = "handled";
+/// See [`HANDLED`].
+pub const POSTPONED: &str = "postponed";
 
 /// The columns of the alerts' table, in its order — the topic before the reminder, as the one-line
 /// alert writes them (`birthday:Dana`) — the files' own column names among them.

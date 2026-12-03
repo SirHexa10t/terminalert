@@ -112,7 +112,10 @@ before: subject, Task, Deadline — the `.done` files still read entries written
     - **The table's columns**: When, Topic, Reminder, Note — the topic before the reminder, as the
       one-line alert writes them, `birthday:Dana` (developer's call, 2026-11-09). "When" there is
       how soon ("in 1 day", "overdue since…"), not the Timing column's rule.
-    - **What is due now and what is coming up** in different colours.
+    - **What is due now and what is coming up** in different colours — one palette for the
+      alerts, the schedule and the marking form (the developer's, 2026-12-03): overdue black on
+      red, due today red, coming within its notice orange — yellow when its topic's urgency is
+      below 3 (whenever, can-wait).
 12. **Order**: by urgency — the counted files, and the listed reminders (ascending or descending:
     whichever looks better, later); within a file, the reminders in the order they're written.
 13. **No snooze.** "Remind me later" is not in the specification.
@@ -141,7 +144,10 @@ before: subject, Task, Deadline — the `.done` files still read entries written
     no "once,"; dates year first, everywhere: "Fri 2026-11-20"; several months shortened, `/`
     between, a day each of theirs — "in Jan/Apr/Jul/Oct, on every 15th" — a quarter's three as "Q1"
     to "Q4", the six odd or even ones as "uneven-months" or "even-months"; several weekdays
-    likewise, "weekly, on Mon/Thu"; a time only when it isn't 00:00.
+    likewise, "weekly, on Mon/Thu"; a time only when it isn't 00:00. A date that comes once has
+    no "next:" line: it would only say that date again (2026-12-03). The timing's dates — numbers,
+    weekday and month names, quarters, even- and uneven-months — take the reminder's colour, and
+    a quiet reminder's are green, its name left plain; the marking form's notes likewise.
 17. **The years since a date** (decided 2026-11-10): in a yearly cycle — memorials, birthdays,
     national holidays, anniversaries: `recurring = true` and `sticky = false`, every timing one
     day of the year (`04-12`, `1990-04-12`, or cron naming one day a year), and no date written
@@ -236,12 +242,19 @@ You have 2 pending reminders for bills (1 overdue), 5 for housefix and 3 for org
   notice or overdue, how it stands ("· today"); last, *Recurring reminders* — this round, or for
   good — as a radio, not a box: Ctrl+A ticks every box in a form, and must not take recurring
   reminders out with the rest.
-- **Undo**: pick what was marked — a handled round, or a finished reminder — to put it back.
+- **Done** (`done`, the developer's design, 2026-12-03 — it replaced `undo`): what was marked, and
+  undoing it. On a terminal a form — a folding section per topic, "bills (3)", latest first —
+  ticked to undo; piped, the list; `done TOPIC REMINDER --undo` by name. Each row: the reminder,
+  the date its mark was for ("(due Thu 2026-12-04)"), its status, and when it was marked
+  ("2026-12-03_05:57"). A mark that took its reminder out of its file is final, done (bright
+  green) or skipped (bright yellow); a recurring reminder's round is handled (green) or
+  postponed (yellow) — the words the marks' messages use too, while the marking form still asks
+  only done or skipped. The `.done` files are unchanged: the status is read from them.
 
 ## Open questions
 
 1. **Command names** — the working ones, until the system has been used: `terminalert` (alone,
-   `show`), `mark`, `undo`, `schedule`, `edit`; in bashrs, `remind`, `remind_mark`, `remind_undo`,
+   `show`), `mark`, `done`, `schedule`, `edit`; in bashrs, `remind`, `remind_mark`, `remind_done`,
    `remind_schedule`, `remind_edit` (the developer's call over `terminalert_mod`, 2026-11-16: the
    `remind_*` family together).
 2. **The alerts' look** — where urgency's word shows (a column, a heading per level…), which way
@@ -306,7 +319,9 @@ Proposed with the plan and not objected to, these are in the code:
     and `schedule` take `--color auto|always|never`, for bashrs's sourcefile, which captures what
     `show` says to end its last line with its own words — the schedule's key — when it says
     anything. Then the wording (requirement 16) and 00:00 as the whole day (requirement 5).
-11. **Next, with the developer**: the schedule grouped by when reminders come — today, 3 days,
+11. **Done — `done`, the palette, the dates coloured, no "next:" for a date once** (2026-12-03):
+    the interface's *Done*, requirements 11 and 16.
+12. **Next, with the developer**: the schedule grouped by when reminders come — today, 3 days,
     1 week, 1 month, 3 months, 1 year, then the rest — each group by urgency, then by date; and
     the alerts' look.
 
@@ -367,6 +382,8 @@ Every name is a working name, each in one place:
   deadline. Weighed with them: list (Apple Reminders' and Microsoft To Do's word, but it clashes
   with the `list` command), category; item, entry, what, matter, memo; When (the output's).
 - **Snooze.**
+- **A separate list of marks beside the undo form** (2026-12-03) — one `done` serves both: the
+  form on a terminal, the list in a pipe.
 - **The schedule's key said by terminalert** (2026-12-03): "Press ALT+R to view schedule!" is
   bashrs's — its sourcefile prints it after the reminders — and never `remind`'s.
 - **`CLICOLOR_FORCE`** for colours into a pipe (2026-12-03) — `--color`, as `ls`, `grep` and `git`

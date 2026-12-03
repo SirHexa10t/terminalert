@@ -164,7 +164,7 @@ fn a_named_reminder_is_marked_and_unmarked() {
     );
     assert_eq!(folder.read("housefix.toml"), "# my chores\npending = '''\n-  Paint\n'''\n");
     assert!(folder.read("housefix.done").contains("row = \"-  Fix the door   # the hinge\""));
-    let undone = folder.run(&["undo", "housefix", "Fix the door"]);
+    let undone = folder.run(&["done", "housefix", "Fix the door", "--undo"]);
     assert!(
         stdout(&undone).starts_with("Undid housefix:Fix the door, done on "),
         "{}",
@@ -188,7 +188,7 @@ fn a_round_is_marked_and_the_reminder_stays() {
     assert!(stdout(&folder.run(&["show"])).contains("(1 overdue)"), "pending from its latest date");
     let marked = folder.run(&["mark", "bills", "Insurance", "--skipped"]);
     assert!(
-        stdout(&marked).starts_with("Marked bills:Insurance skipped — the round of "),
+        stdout(&marked).starts_with("Marked bills:Insurance postponed — the round of "),
         "{}",
         stdout(&marked)
     );
@@ -297,6 +297,57 @@ fn what_can_t_run_says_why() {
     assert_eq!(early.status.code(), Some(2));
 }
 
+/// Off a terminal, `done` lists each topic's marks, latest first — the reminder, the date its
+/// mark was for, its status (finished done or skipped; a round handled or postponed) and when it
+/// was marked — its columns lined up through the list. A topic narrows it; a reminder needs --undo.
+#[test]
+fn done_lists_what_was_marked() {
+    let folder = Folder::new("done_list");
+    folder.write("housefix.toml", "pending = '''\n-  Fix the door\n-  Paint\n'''\n");
+    let bills = format!(
+        "recurring = true\nsticky = true\npending = '''\n{}  Insurance\n'''\n",
+        month_day(-3)
+    );
+    folder.write("bills.toml", &bills);
+    assert_eq!(stdout(&folder.run(&["done"])), "Nothing marked yet.\n");
+    folder.run(&["mark", "housefix", "Fix the door"]);
+    folder.run(&["mark", "housefix", "Paint", "--skipped"]);
+    folder.run(&["mark", "bills", "Insurance"]);
+    let listed = stdout(&folder.run(&["done"]));
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 5, "{listed}");
+    assert_eq!((lines[0], lines[2]), ("bills (1)", "housefix (2)"), "{listed}");
+    assert!(
+        lines[1].starts_with("  Insurance     (due ") && lines[1].contains(")  handled  "),
+        "{listed}"
+    );
+    let status_at =
+        |line: &str, word: &str| line.find(word).unwrap_or_else(|| panic!("{word}: {listed}"));
+    assert_eq!(
+        status_at(lines[1], "handled"),
+        status_at(lines[3], "skipped"),
+        "lined up: {listed}"
+    );
+    assert!(
+        lines[3].starts_with("  Paint ") && lines[4].starts_with("  Fix the door "),
+        "latest first: {listed}"
+    );
+    let marked = lines[4].rsplit("  ").next().unwrap();
+    assert!(
+        marked.len() == 16 && marked.as_bytes()[10] == b'_',
+        "marked as 2026-12-03_05:57: {marked}"
+    );
+    let coloured = stdout(&folder.run(&["done", "--color", "always"]));
+    assert!(
+        coloured.contains("\x1b[92mdone\x1b[0m") && coloured.contains("\x1b[93mskipped\x1b[0m"),
+        "{coloured}"
+    );
+    assert!(coloured.contains("\x1b[32mhandled\x1b[0m"), "a round's darker shade: {coloured}");
+    assert_eq!(stdout(&folder.run(&["done", "bills"])).lines().next(), Some("bills (1)"));
+    let unsure = folder.run(&["done", "housefix", "Paint"]);
+    assert_eq!(unsure.status.code(), Some(2), "a reminder needs --undo: {}", stderr(&unsure));
+}
+
 /// `--color always` colours even into a pipe, NO_COLOR or not — a program capturing the output to
 /// print it on asks for that; `never` never does, and `auto` (the default) not into a pipe.
 #[test]
@@ -306,7 +357,7 @@ fn colour_is_as_asked() {
     let shown = |args: &[&str]| stdout(&folder.run(args));
     assert_eq!(
         shown(&["show", "--color", "always"]),
-        "\x1b[1;33mDue today\x1b[0m: appointments:Dentist\n"
+        "\x1b[1;31mDue today\x1b[0m: appointments:Dentist\n"
     );
     assert_eq!(shown(&["show", "--color", "never"]), "Due today: appointments:Dentist\n");
     assert_eq!(shown(&["show"]), "Due today: appointments:Dentist\n", "auto: no terminal here");

@@ -37,8 +37,9 @@ pub enum Command {
     Show(ShowArgs),
     /// Mark reminders done or skipped: picked in a form, or named.
     Mark(MarkArgs),
-    /// Undo a mark: picked in a form, or named.
-    Undo(UndoArgs),
+    /// What was marked — done, skipped, handled or postponed — and undoing it: on a terminal, a
+    /// form of each topic's marks, ticked to undo; otherwise, the list; with --undo, one by name.
+    Done(DoneArgs),
     /// Spell out each topic's schedule: every timing in words with its next dates, and every
     /// problem in its file.
     Schedule(TopicsArgs),
@@ -125,13 +126,19 @@ pub struct MarkArgs {
     pub folder: Folder,
 }
 
-/// What `undo` takes.
+/// What `done` takes.
 #[derive(Args, Debug, Clone, Default, PartialEq, Eq)]
-pub struct UndoArgs {
-    /// The topic — a file's name without `.toml`. Alone, it narrows the form to it.
+pub struct DoneArgs {
+    /// The topic — a file's name without `.toml`. Alone, it narrows the view to it.
     pub topic: Option<String>,
-    /// The reminder whose latest mark to undo. Named, there's no form.
+    /// The reminder whose latest mark to undo, with --undo.
+    #[arg(requires = "undo")]
     pub reminder: Option<String>,
+    /// Undo the named reminder's latest mark, with no form: `done TOPIC REMINDER --undo`.
+    #[arg(long, requires = "reminder")]
+    pub undo: bool,
+    #[command(flatten)]
+    pub color: Color,
     #[command(flatten)]
     pub folder: Folder,
 }
@@ -189,7 +196,7 @@ impl Command {
         let exit = match self {
             Command::Show(args) => show(&args, &now),
             Command::Mark(args) => mark(&args, &now),
-            Command::Undo(args) => undo(&args),
+            Command::Done(args) => done(&args),
             Command::Schedule(args) => schedule(&args, &now),
             Command::Edit(args) => edit(&args),
         };
@@ -285,11 +292,18 @@ fn mark(args: &MarkArgs, now: &Zoned) -> Exit {
     exit
 }
 
-fn undo(args: &UndoArgs) -> Exit {
+fn done(args: &DoneArgs) -> Exit {
     let shelf = match shelf(&args.folder, args.topic.as_slice()) {
         Ok(shelf) => shelf,
         Err(err) => return fatal(&err),
     };
+    let marked = shelf.iter().any(|(_, record)| !record.entries.is_empty());
+    // Off a terminal — piped, or a script — and with nothing to pick, the view is the list.
+    let picking = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if args.reminder.is_none() && !(picking && marked) {
+        print!("{}", render::done_list(&shelf, args.color.colors()));
+        return Exit::Clean;
+    }
     let picked: Vec<(&Topic, Entry)> = match (&args.topic, &args.reminder) {
         (Some(_), Some(reminder)) => {
             let (topic, record) = &shelf[0];
@@ -408,11 +422,13 @@ fn marking_form(
     let mut form =
         radio(form, HOW, &hows.map(How::word), hows.iter().position(|each| *each == how));
     let mut reminders = Vec::new();
+    let colors = Color::default().colors();
     for (topic, record) in shelf {
         for (at, reminder) in topic.reminders.iter().enumerate() {
             let state = due::state(reminder, &topic.settings, record.round(&reminder.what), now);
-            let mut choice = terminal_choice::Choice::named(reminder.what.clone())
-                .note(render::mark_note(&reminder.timing, &state, now));
+            let mut choice = terminal_choice::Choice::named(reminder.what.clone()).note(
+                render::mark_note(&reminder.timing, &state, topic.settings.urgency, now, colors),
+            );
             if at == 0 {
                 choice = choice.heading(format!("{} ({})", topic.name, topic.reminders.len()));
             }
@@ -441,38 +457,49 @@ fn radio(
     form
 }
 
-/// The marks to undo, picked in a form — `None` when it's left without submitting.
+/// The marks to undo, picked in the done view's form: a section per topic that folds away, titled
+/// with its name and how many marks it has, latest first, each noted as the list prints it —
+/// `None` when it's left without submitting.
 fn pick_marks(shelf: &[(Topic, Record)]) -> Result<Option<Vec<(&Topic, Entry)>>> {
-    let mut form = terminal_choice::Form::new().title("Undo marks").comment(
-        "Tick the marks to undo, latest first, then Submit — Esc leaves everything as it is.",
-    );
+    let marks: Vec<(&Topic, &Entry)> = shelf
+        .iter()
+        .flat_map(|(topic, record)| record.entries.iter().rev().map(move |entry| (topic, entry)))
+        .collect();
+    let widths = render::mark_widths(marks.iter().map(|(_, entry)| *entry));
+    let colors = Color::default().colors();
+    let mut options = Vec::new();
     for (topic, record) in shelf {
-        let labels: Vec<String> = record.entries.iter().rev().map(render::entry_label).collect();
-        if !labels.is_empty() {
-            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
-            form = form.checkboxes(group(topic), &labels);
+        for (at, entry) in record.entries.iter().rev().enumerate() {
+            let mut choice = terminal_choice::Choice::named(entry.reminder.clone())
+                .note(render::mark_columns(entry, widths, colors));
+            if at == 0 {
+                choice = choice.heading(format!("{} ({})", topic.name, record.entries.len()));
+            }
+            options.push(choice);
         }
     }
+    let mut form = terminal_choice::Form::new()
+        .title("Marked reminders")
+        .comment("Tick what to undo, then Submit — Esc leaves everything as it is.")
+        .choices("", options)
+        .collapsible();
     if !run_form(&mut form, NAME_THE_REMINDER)? {
         return Ok(None);
     }
-    let picked = shelf
-        .iter()
-        .flat_map(|(topic, record)| {
-            let ticked = form.checked(&group(topic));
-            record
-                .entries
-                .iter()
-                .filter(move |entry| ticked.contains(&render::entry_label(entry).as_str()))
-                .map(move |entry| (topic, entry.clone()))
-        })
+    // Read by place, as the marking form is: one reminder may have several marks.
+    let ticked = form.items.iter().flat_map(|item| match item {
+        terminal_choice::Item::Checkboxes { options, .. } => {
+            options.iter().map(|option| option.checked).collect()
+        }
+        _ => Vec::new(),
+    });
+    let picked = marks
+        .into_iter()
+        .zip(ticked)
+        .filter(|(_, ticked)| *ticked)
+        .map(|((topic, entry), _)| (topic, entry.clone()))
         .collect();
     Ok(Some(picked))
-}
-
-/// A form's group for `topic`: its file's name, which no other group can have.
-fn group(topic: &Topic) -> String {
-    topic.file_name()
 }
 
 /// The marking form's radio groups, around its reminders. A radio rather than a box for "for good",
