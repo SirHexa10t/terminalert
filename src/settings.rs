@@ -1,10 +1,12 @@
 //! A topic's settings — said once, at the top of its file — and their defaults, which are the
 //! project's own: the values `template.toml` writes, read from it, so that the format's reference
-//! and the program can't disagree on them.
+//! and the program can't disagree on them. A setting is written back as it is read: by its key,
+//! its value in the file's words ([`Settings::differing_from`]).
 
 use std::ops::Range;
 use std::sync::LazyLock;
 
+use jiff::fmt::friendly::{Designator, Spacing, SpanPrinter};
 use serde::Deserialize;
 use toml::Spanned;
 
@@ -52,6 +54,57 @@ pub struct Settings {
     pub urgency: Urgency,
 }
 
+/// A setting's key, as a file writes it: its field in [`Written`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Recurring,
+    Notice,
+    Sticky,
+    Urgency,
+}
+
+impl Key {
+    /// The key as the file writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Key::Recurring => "recurring",
+            Key::Notice => "notice",
+            Key::Sticky => "sticky",
+            Key::Urgency => "urgency",
+        }
+    }
+}
+
+impl Settings {
+    /// Every setting as a file writes it — its key, and its value as TOML — in the template's
+    /// order. Two settings are the same when they're written the same.
+    pub fn values(&self) -> [(Key, String); 4] {
+        // Every field named, so a new setting doesn't build until it can be written too.
+        let Settings { recurring, notice, sticky, urgency } = self;
+        [
+            (Key::Recurring, toml::Value::from(*recurring)),
+            (Key::Notice, toml::Value::from(notice_words(*notice))),
+            (Key::Sticky, toml::Value::from(*sticky)),
+            (Key::Urgency, toml::Value::from(i64::from(urgency.level()))),
+        ]
+        .map(|(key, value)| (key, value.to_string()))
+    }
+
+    /// Each of these settings that `before` doesn't share, as [`Settings::values`] writes it.
+    pub fn differing_from(&self, before: &Settings) -> Vec<(Key, String)> {
+        let differing = self.values().into_iter().zip(before.values());
+        differing.filter(|(now, was)| now != was).map(|(now, _)| now).collect()
+    }
+
+    /// Whether the setting `key` is at its default.
+    pub fn is_default(&self, key: Key) -> bool {
+        self.values()
+            .into_iter()
+            .zip(defaults().values())
+            .any(|((each, value), (_, default))| each == key && value == default)
+    }
+}
+
 /// The project's defaults: every setting as `template.toml` writes it.
 pub fn defaults() -> &'static Settings {
     static DEFAULTS: LazyLock<Settings> = LazyLock::new(|| {
@@ -67,9 +120,9 @@ pub fn defaults() -> &'static Settings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Written {
-    recurring: Option<bool>,
+    recurring: Option<Spanned<bool>>,
     notice: Option<Spanned<String>>,
-    sticky: Option<bool>,
+    sticky: Option<Spanned<bool>>,
     urgency: Option<Spanned<i64>>,
     pub(crate) pending: Option<Spanned<String>>,
 }
@@ -87,12 +140,38 @@ impl Written {
         let urgency = self.urgency.as_ref().map(spanned(|level: &i64| urgency(*level)));
         let urgency = or_default(urgency, defaults.urgency, &mut missets);
         let settings = Settings {
-            recurring: self.recurring.unwrap_or(defaults.recurring),
+            recurring: self.recurring.as_ref().map_or(defaults.recurring, |set| *set.get_ref()),
             notice,
-            sticky: self.sticky.unwrap_or(defaults.sticky),
+            sticky: self.sticky.as_ref().map_or(defaults.sticky, |set| *set.get_ref()),
             urgency,
         };
         (settings, missets)
+    }
+
+    /// Where the last setting the file writes ends, if it writes one.
+    pub(crate) fn settings_end(&self) -> Option<usize> {
+        // Every field named, so a new setting doesn't build until it is counted here too.
+        let Written { recurring, notice, sticky, urgency, pending: _ } = self;
+        [
+            recurring.as_ref().map(Spanned::span),
+            notice.as_ref().map(Spanned::span),
+            sticky.as_ref().map(Spanned::span),
+            urgency.as_ref().map(Spanned::span),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|at| at.end)
+        .max()
+    }
+
+    /// Where the file writes `key`'s value, if it does.
+    pub(crate) fn value_at(&self, key: Key) -> Option<Range<usize>> {
+        match key {
+            Key::Recurring => self.recurring.as_ref().map(Spanned::span),
+            Key::Notice => self.notice.as_ref().map(Spanned::span),
+            Key::Sticky => self.sticky.as_ref().map(Spanned::span),
+            Key::Urgency => self.urgency.as_ref().map(Spanned::span),
+        }
     }
 
     /// The settings of a file that writes every one of them, each valid — the template.
@@ -100,10 +179,12 @@ impl Written {
         let missing = |name: &str| format!("no {name}");
         let notice = self.notice.as_ref().ok_or_else(|| missing("notice"))?;
         let urgency = self.urgency.as_ref().ok_or_else(|| missing("urgency"))?;
+        let recurring = self.recurring.as_ref().ok_or_else(|| missing("recurring"))?;
+        let sticky = self.sticky.as_ref().ok_or_else(|| missing("sticky"))?;
         Ok(Settings {
-            recurring: self.recurring.ok_or_else(|| missing("recurring"))?,
+            recurring: *recurring.get_ref(),
             notice: self::notice(notice.get_ref())?,
-            sticky: self.sticky.ok_or_else(|| missing("sticky"))?,
+            sticky: *sticky.get_ref(),
             urgency: self::urgency(*urgency.get_ref())?,
         })
     }
@@ -130,7 +211,7 @@ fn or_default<T>(found: Option<Result<T, Misset>>, default: T, missets: &mut Vec
 }
 
 /// A notice as a file writes it: a length — "3 days", "2 weeks", "12 hours" — never negative.
-fn notice(text: &str) -> Result<jiff::Span, String> {
+pub(crate) fn notice(text: &str) -> Result<jiff::Span, String> {
     let span: jiff::Span = text.parse().map_err(|_| {
         format!("can't read the notice {text:?}: write a length, like \"3 days\", \"2 weeks\" or \"12 hours\"")
     })?;
@@ -140,6 +221,18 @@ fn notice(text: &str) -> Result<jiff::Span, String> {
         ));
     }
     Ok(span)
+}
+
+/// A notice in words: "1 week", "5 days" — "0 days" for none, which a span would call 0 seconds.
+/// The words a file writes it in, read back as [`notice`] reads them, and the output's.
+pub(crate) fn notice_words(notice: jiff::Span) -> String {
+    if notice.is_zero() {
+        return "0 days".to_owned();
+    }
+    SpanPrinter::new()
+        .designator(Designator::Verbose)
+        .spacing(Spacing::BetweenUnitsAndDesignators)
+        .span_to_string(&notice)
 }
 
 /// An urgency as a file writes it: one of its numbers.
@@ -210,5 +303,82 @@ mod tests {
     fn a_misspelled_setting_is_refused() {
         let refused = toml::from_str::<Written>("stiky = true\n").unwrap_err();
         assert!(refused.message().contains("stiky"), "{refused}");
+    }
+
+    /// A setting differing is named as a file writes it — its key, its value as TOML — in the
+    /// template's order; one that doesn't, not at all.
+    #[test]
+    fn settings_differing_are_named_as_a_file_writes_them() {
+        let before = defaults();
+        assert!(before.differing_from(before).is_empty());
+        let after = Settings {
+            recurring: true,
+            notice: notice("2 weeks").unwrap(),
+            sticky: true,
+            urgency: Urgency::new(5).unwrap(),
+        };
+        let named: Vec<(&str, String)> = after
+            .differing_from(before)
+            .into_iter()
+            .map(|(key, value)| (key.name(), value))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("recurring", "true".to_owned()),
+                ("notice", "\"2 weeks\"".to_owned()),
+                ("sticky", "true".to_owned()),
+                ("urgency", "5".to_owned()),
+            ]
+        );
+    }
+
+    /// A setting is at its default when it's written as the default is — the rest, one by one,
+    /// aren't.
+    #[test]
+    fn a_setting_is_default_when_it_is_written_as_the_default_is() {
+        let keys = defaults().values().map(|(key, _)| key);
+        assert!(keys.iter().all(|&key| defaults().is_default(key)));
+        let mut settings = defaults().clone();
+        settings.notice = notice("24 hours").unwrap();
+        assert!(!settings.is_default(Key::Notice), "a day's hours, written otherwise");
+        assert!(
+            keys.iter().filter(|&&key| key != Key::Notice).all(|&key| settings.is_default(key))
+        );
+        settings.notice = notice("1 day").unwrap();
+        settings.urgency = Urgency::new(4).unwrap();
+        assert!(settings.is_default(Key::Notice) && !settings.is_default(Key::Urgency));
+    }
+
+    /// Each key is the field a file writes the setting under: written under its name, it reads,
+    /// found where it is written.
+    #[test]
+    fn each_key_is_its_setting_s_field() {
+        let every = Settings {
+            recurring: true,
+            notice: notice("2 weeks").unwrap(),
+            sticky: true,
+            urgency: Urgency::new(5).unwrap(),
+        };
+        for (key, value) in every.differing_from(defaults()) {
+            let text = format!("{} = {value}\n", key.name());
+            let written: Written = toml::from_str(&text).unwrap();
+            let at = written.value_at(key).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(&text[at.clone()], value);
+            assert_eq!(written.settings_end(), Some(at.end));
+        }
+    }
+
+    /// A notice said in words reads back as the same notice: the words the output says it in are
+    /// the words a file can write.
+    #[test]
+    fn a_notice_s_words_read_back_as_it() {
+        for text in ["0 days", "12 hours", "1 week", "1 day 12 hours", "36 hours", "P1M", "90m"] {
+            let read = notice(text).unwrap();
+            let again = notice(&notice_words(read)).unwrap();
+            assert_eq!(again.fieldwise(), read.fieldwise(), "{text} → {}", notice_words(read));
+        }
+        assert_eq!(notice_words(notice("P1M").unwrap()), "1 month");
+        assert_eq!(notice_words(jiff::Span::new()), "0 days");
     }
 }

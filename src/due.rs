@@ -1,5 +1,6 @@
 //! What is due at a moment: each reminder's state, and the alerts the due ones make — listed one
-//! by one, or counted per topic — in the order they're shown.
+//! by one, or counted per topic — in the order they're shown; and, for the schedule, every
+//! reminder grouped by when it comes next.
 //!
 //! A reminder shows from its notice ahead of its date — never before its date before has ended,
 //! so a round marked keeps it quiet for the rest of its day. On the date it is due today; after
@@ -17,6 +18,29 @@ use crate::topic::{Reminder, Topic};
 
 /// Whether the most urgent topics come first — the reminders' order, which way it runs.
 const MOST_URGENT_FIRST: bool = true;
+
+/// The schedule's groups by priority, the most urgent first — the order they're shown in, and the
+/// order a reminder is tried against them: it goes in the first that holds it, so it shows once,
+/// where it is most urgent (the developer's design, 2026-12-04). The spans are the developer's
+/// (2026-11-12), written as lengths are — the titles' words too, "Within 3 days" — each reaching
+/// farther than the one before it.
+pub const GROUPS: [When; 10] = [
+    When::Overdue,
+    When::Today,
+    When::Within("3 days"),
+    When::Within("1 week"),
+    When::Within("1 month"),
+    When::Within("3 months"),
+    When::Within("1 year"),
+    When::Later,
+    When::Anytime,
+    When::Missed,
+];
+
+/// The most missed to-dos the schedule lists, and the marking form offers to step: the latest —
+/// the developer's number (2026-12-04), enough to put a few weeks' record right. The older ones
+/// are left out at the Missed group's end, and counted.
+pub const MISSED_SHOWN: usize = 40;
 
 /// What a reminder is, at a moment.
 #[derive(Debug, Clone, PartialEq)]
@@ -183,20 +207,165 @@ pub fn due<'a>(shelf: &'a [(Topic, Record)], now: &Zoned) -> Due<'a> {
     due
 }
 
-/// The years `reminder`'s date reaches at the date `state` alerts of, from the date its year was
-/// written with — none below one, and none for a reminder written without its year.
+/// The years `reminder`'s date reaches at the date `state` alerts of (see [`years_on`]).
 fn years_at(reminder: &Reminder, state: &State) -> Option<i16> {
-    let since = reminder.timing.since()?;
     let (State::Upcoming(at) | State::Today(at)) = state else { return None };
+    years_on(reminder, at)
+}
+
+/// The years `reminder`'s date `at` reaches, from the date its year was written with — none below
+/// one, and none for a reminder written without its year.
+fn years_on(reminder: &Reminder, at: &Occurrence) -> Option<i16> {
+    let since = reminder.timing.since()?;
     let years = at.start.date().year() - since.year();
     (years >= 1).then_some(years)
 }
 
+/// The to-dos missed — their dates gone by unmarked, never to come again — as the schedule's
+/// Missed group lists them: the latest [`MISSED_SHOWN`], the latest first; and how many older
+/// ones it leaves out.
+pub fn missed<'a>(shelf: &'a [(Topic, Record)], now: &Zoned) -> (Vec<Coming<'a>>, usize) {
+    grouped(shelf, now)
+        .into_iter()
+        .find(|group| group.when == When::Missed)
+        .map_or((Vec::new(), 0), |group| (group.reminders, group.left_out))
+}
+
+/// When a reminder comes, as the schedule groups it: one of [`GROUPS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// Past its date, not marked: a sticky reminder.
+    Overdue,
+    /// Due today.
+    Today,
+    /// Coming within this length past today.
+    Within(&'static str),
+    /// Coming some day.
+    Later,
+    /// A chore: whenever it's done.
+    Anytime,
+    /// Not to come again: a to-do whose date went by unmarked — the developer's word (2026-12-04).
+    Missed,
+}
+
+impl When {
+    /// Whether this group holds a reminder in `state` at `now`, whose next date not handled yet is
+    /// `next` — taken alone: a group before it in [`GROUPS`] may hold it too, and take it first.
+    fn holds(self, state: &State, next: Option<&Occurrence>, now: &Zoned) -> bool {
+        let today = now.date();
+        match self {
+            When::Overdue => matches!(state, State::Overdue(_)),
+            When::Today => next.is_some_and(|at| at.start.date() <= today),
+            When::Within(span) => {
+                let span: jiff::Span = span.parse().expect("GROUPS' spans are written as lengths");
+                let end = today.checked_add(span);
+                next.is_some_and(|at| end.is_ok_and(|end| at.start.date() <= end))
+            }
+            When::Later => next.is_some(),
+            When::Anytime => matches!(state, State::Pending),
+            When::Missed => next.is_none(),
+        }
+    }
+
+    /// How many reminders this group lists at most: the missed, [`MISSED_SHOWN`] — the latest, as
+    /// they run; every other group, all it holds.
+    fn listed_at_most(self) -> Option<usize> {
+        (self == When::Missed).then_some(MISSED_SHOWN)
+    }
+}
+
+/// A reminder in the schedule.
+#[derive(Debug)]
+pub struct Coming<'a> {
+    pub topic: &'a Topic,
+    pub reminder: &'a Reminder,
+    /// What it is now: the colour it is told in, as its alert's.
+    pub state: State,
+    /// Its group.
+    pub when: When,
+    /// The date it is grouped by: the one it is overdue since, the next not handled yet — today's
+    /// included — or, missed, the one it had; none for a chore.
+    pub at: Option<Occurrence>,
+    /// In a yearly cycle, the years its next date reaches (see [`Alert::years`]).
+    pub years: Option<i16>,
+}
+
+/// One of the schedule's groups, and its reminders, in order.
+#[derive(Debug)]
+pub struct Group<'a> {
+    pub when: When,
+    pub reminders: Vec<Coming<'a>>,
+    /// How many more it holds than it lists, left out at its end: the oldest missed, past
+    /// [`MISSED_SHOWN`]; none in any other group.
+    pub left_out: usize,
+}
+
+/// Every reminder of `shelf` — each topic with its record — at `now`, grouped by when it comes
+/// next ([`When`]): each in one group, the groups in their order, the empty ones left out. Within
+/// a group, as [`in_order`] says — the missed past [`MISSED_SHOWN`] left out, and counted.
+pub fn grouped<'a>(shelf: &'a [(Topic, Record)], now: &Zoned) -> Vec<Group<'a>> {
+    let mut coming = Vec::new();
+    for (topic, record) in shelf {
+        let yearly = topic.is_yearly_cycle(now.date());
+        for reminder in &topic.reminders {
+            let round = record.round(&reminder.what);
+            let state = state(reminder, &topic.settings, round, now);
+            let next = match state {
+                State::Pending => None,
+                _ => round_to_mark(reminder, &topic.settings, round, now),
+            };
+            // Every reminder has a group: Later holds any with a date to come, Missed the rest.
+            let when = GROUPS
+                .into_iter()
+                .find(|when| when.holds(&state, next.as_ref(), now))
+                .expect("Later or Missed holds every reminder");
+            let at = if when == When::Missed { reminder.timing.around(now).0 } else { next };
+            let years = at.as_ref().filter(|_| yearly).and_then(|at| years_on(reminder, at));
+            coming.push(Coming { topic, reminder, state, when, at, years });
+        }
+    }
+    let mut groups = Vec::new();
+    for when in GROUPS {
+        let (mut reminders, rest): (Vec<_>, Vec<_>) =
+            coming.into_iter().partition(|coming| coming.when == when);
+        coming = rest;
+        reminders.sort_by(|a, b| in_order(when, a, b));
+        let listed =
+            when.listed_at_most().map_or(reminders.len(), |most| most.min(reminders.len()));
+        let left_out = reminders.len() - listed;
+        reminders.truncate(listed);
+        if !reminders.is_empty() {
+            groups.push(Group { when, reminders, left_out });
+        }
+    }
+    groups
+}
+
+/// Two reminders' order in the group `when`. What is still to do goes by urgency, then by date
+/// forward — the longest overdue, or the soonest, first. The missed go by date alone, backward —
+/// the latest first, so that what a limit leaves out is the oldest (the developer's, 2026-12-04)
+/// — then by urgency. Then by topic, then in their file's order.
+fn in_order(when: When, a: &Coming, b: &Coming) -> Ordering {
+    let date = |coming: &Coming| coming.at.as_ref().map(|at| at.start.timestamp());
+    let urgency = || by_urgency_alone(a.topic, b.topic);
+    let by_date_first = match when {
+        When::Missed => date(b).cmp(&date(a)).then_with(urgency),
+        _ => urgency().then_with(|| date(a).cmp(&date(b))),
+    };
+    by_date_first
+        .then_with(|| a.topic.name.cmp(&b.topic.name))
+        .then_with(|| a.reminder.line.cmp(&b.reminder.line))
+}
+
 /// The topics' order: by urgency, then by name.
 fn by_urgency(a: &Topic, b: &Topic) -> Ordering {
+    by_urgency_alone(a, b).then_with(|| a.name.cmp(&b.name))
+}
+
+/// Two topics' order by their urgency alone.
+fn by_urgency_alone(a: &Topic, b: &Topic) -> Ordering {
     let urgency = a.settings.urgency.cmp(&b.settings.urgency);
-    let urgency = if MOST_URGENT_FIRST { urgency.reverse() } else { urgency };
-    urgency.then_with(|| a.name.cmp(&b.name))
+    if MOST_URGENT_FIRST { urgency.reverse() } else { urgency }
 }
 
 #[cfg(test)]
@@ -405,6 +574,216 @@ mod tests {
             years(&ahead).iter().all(|(_, years)| years.is_none()),
             "a date written ahead: not a yearly cycle"
         );
+    }
+
+    /// `shelf`'s topics as `(name, text)`, each with its record — `rounds` marked in it, as
+    /// `(topic, reminder, round)`.
+    fn shelf_of(files: &[(&str, &str)], rounds: &[(&str, &str, &str)]) -> Vec<(Topic, Record)> {
+        files
+            .iter()
+            .map(|(name, text)| {
+                let topic = topic(name, text);
+                let mut record = Record::of(&topic.path);
+                for (_, reminder, due) in rounds.iter().filter(|(of, ..)| of == name) {
+                    record.entries.push(round(reminder, due));
+                }
+                (topic, record)
+            })
+            .collect()
+    }
+
+    /// The schedule's groups at `now`, each reminder as `topic:reminder`.
+    fn grouped_at(shelf: &[(Topic, Record)], now: &str) -> Vec<(When, Vec<String>)> {
+        grouped(shelf, &at(now))
+            .iter()
+            .map(|group| {
+                let names = group
+                    .reminders
+                    .iter()
+                    .map(|coming| format!("{}:{}", coming.topic.name, coming.reminder.what))
+                    .collect();
+                (group.when, names)
+            })
+            .collect()
+    }
+
+    /// Every reminder is in one group, by when it comes next: overdue; today; within 3 days, 1
+    /// week, 1 month, 3 months, 1 year — each span's last day its own, the day after the next
+    /// span's; later; the chores anytime; a to-do whose date has passed. Empty groups are left
+    /// out. Within a group, by urgency first — a later date of a more urgent topic leads — then
+    /// date, then topic.
+    #[test]
+    fn the_schedule_groups_each_reminder_once_by_when_it_comes_next() {
+        // Thursday 2026-11-12.
+        let shelf = shelf_of(
+            &[
+                (
+                    "bills",
+                    "recurring = true\nsticky = true\nurgency = 4\npending = '''\n1st  Rent\n20th  Internet\n'''\n",
+                ),
+                ("birthday", "recurring = true\npending = '''\n1990-11-14  Dana\n'''\n"),
+                ("chores", "pending = '''\n2026-11-16  Mop\n'''\n"),
+                ("deadlines", "urgency = 5\npending = '''\n2026-11-19  Report\n'''\n"),
+                (
+                    "events",
+                    "pending = '''\n2026-12-12  Party\n2026-12-13  Concert\n2027-11-12  Expo\n2027-11-13  Fair\n2026-11-10  Fete\n'''\n",
+                ),
+                ("housefix", "urgency = 1\npending = '''\n-  Fix the door\n'''\n"),
+                (
+                    "routine",
+                    "recurring = true\npending = '''\ndaily  Water\n15th  Trash\n16th  Gym\n19th  Yoga\n'''\n",
+                ),
+            ],
+            &[("bills", "Internet", "2026-10-20")],
+        );
+        let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            grouped_at(&shelf, "2026-11-12T09:00"),
+            [
+                (When::Overdue, names(&["bills:Rent"])),
+                (When::Today, names(&["routine:Water"])),
+                (When::Within("3 days"), names(&["birthday:Dana", "routine:Trash"])),
+                (
+                    When::Within("1 week"),
+                    names(&["deadlines:Report", "chores:Mop", "routine:Gym", "routine:Yoga"])
+                ),
+                (When::Within("1 month"), names(&["bills:Internet", "events:Party"])),
+                (When::Within("3 months"), names(&["events:Concert"])),
+                (When::Within("1 year"), names(&["events:Expo"])),
+                (When::Later, names(&["events:Fair"])),
+                (When::Anytime, names(&["housefix:Fix the door"])),
+                (When::Missed, names(&["events:Fete"])),
+            ]
+        );
+    }
+
+    /// A reminder goes by the date it comes next not handled yet: a round marked moves it on to
+    /// its next — and a yearly cycle counts the years that date reaches.
+    #[test]
+    fn a_handled_round_goes_by_its_next_date() {
+        let shelf = shelf_of(
+            &[
+                ("bills", "recurring = true\nsticky = true\npending = '''\n1st  Rent\n'''\n"),
+                ("birthday", "recurring = true\npending = '''\n1990-11-12  Dana\n'''\n"),
+                ("routine", "recurring = true\npending = '''\ndaily  Water\n'''\n"),
+            ],
+            &[("bills", "Rent", "2026-11-01"), ("routine", "Water", "2026-11-12")],
+        );
+        let groups = grouped(&shelf, &at("2026-11-12T09:00"));
+        let found = |what: &str| {
+            groups
+                .iter()
+                .flat_map(|group| &group.reminders)
+                .find(|coming| coming.reminder.what == what)
+                .map(|coming| (coming.when, coming.at.as_ref().map(Occurrence::key), coming.years))
+                .unwrap()
+        };
+        assert_eq!(found("Rent"), (When::Within("1 month"), Some("2026-12-01".into()), None));
+        assert_eq!(found("Water"), (When::Within("3 days"), Some("2026-11-13".into()), None));
+        assert_eq!(found("Dana"), (When::Today, Some("2026-11-12".into()), Some(36)));
+    }
+
+    /// The missed run the other way: by date alone, the latest first — a more urgent topic's older
+    /// one after — so that the oldest are what a limit leaves out; a date shared goes by urgency.
+    /// The marking form's missed are the schedule's, in its order.
+    #[test]
+    fn the_missed_run_latest_first() {
+        let shelf = shelf_of(
+            &[
+                (
+                    "deadlines",
+                    "urgency = 5\npending = '''\n2026-11-02  Report\n2026-11-09  Taxes\n'''\n",
+                ),
+                ("events", "pending = '''\n2026-11-10  Fete\n2026-11-02  Fair\n'''\n"),
+                ("errands", "urgency = 1\npending = '''\n2026-11-11  Library\n'''\n"),
+            ],
+            &[],
+        );
+        let latest_first: Vec<String> = [
+            "errands:Library",
+            "events:Fete",
+            "deadlines:Taxes",
+            "deadlines:Report",
+            "events:Fair",
+        ]
+        .map(String::from)
+        .into();
+        let groups = grouped_at(&shelf, "2026-11-12T09:00");
+        assert_eq!(groups, [(When::Missed, latest_first.clone())]);
+        let missed: Vec<String> = missed(&shelf, &at("2026-11-12T09:00"))
+            .0
+            .iter()
+            .map(|coming| format!("{}:{}", coming.topic.name, coming.reminder.what))
+            .collect();
+        assert_eq!(missed, latest_first);
+    }
+
+    /// The Missed group lists the latest [`MISSED_SHOWN`] alone: the older ones are left out, at
+    /// its end, and counted — and the marking form's missed are what it lists.
+    #[test]
+    fn the_missed_past_the_limit_are_left_out_and_counted() {
+        let first = jiff::civil::date(2026, 1, 1);
+        let rows: String = (1..=MISSED_SHOWN + 2)
+            .map(|day| {
+                let date = first.checked_add(jiff::Span::new().days(day as i64)).unwrap();
+                format!("{date}  To-do {day}\n")
+            })
+            .collect();
+        let shelf = shelf_of(&[("errands", &format!("pending = '''\n{rows}'''\n"))], &[]);
+        let now = at("2026-11-12T09:00");
+        let groups = grouped(&shelf, &now);
+        let [Group { when: When::Missed, reminders, left_out }] = &groups[..] else {
+            panic!("{groups:?}")
+        };
+        assert_eq!((reminders.len(), *left_out), (MISSED_SHOWN, 2));
+        let what = |coming: &Coming| coming.reminder.what.clone();
+        assert_eq!(what(&reminders[0]), format!("To-do {}", MISSED_SHOWN + 2), "the latest");
+        assert_eq!(what(&reminders[MISSED_SHOWN - 1]), "To-do 3", "To-dos 1 and 2 left out");
+        let (missed, older) = missed(&shelf, &now);
+        assert_eq!(
+            missed.iter().map(what).collect::<Vec<_>>(),
+            reminders.iter().map(what).collect::<Vec<_>>()
+        );
+        assert_eq!(older, 2);
+    }
+
+    /// Each span is a length, each reaching farther than the one before it — or the one after
+    /// could never hold a reminder, the one before taking all it could.
+    #[test]
+    fn the_spans_reach_ever_farther() {
+        let today = jiff::civil::date(2026, 1, 31);
+        let ends: Vec<jiff::civil::Date> = GROUPS
+            .iter()
+            .filter_map(|when| match when {
+                When::Within(span) => Some(today.checked_add(span.parse::<jiff::Span>().unwrap())),
+                _ => None,
+            })
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(ends.len(), 5);
+        assert!(ends.windows(2).all(|pair| pair[0] < pair[1]), "{ends:?}");
+    }
+
+    /// The groups hold their reminders alone, as well as in order: Today holds what Overdue takes
+    /// first (a date before today), a wider span what a narrower one takes, Later any date to come
+    /// — which is why the order is the priority.
+    #[test]
+    fn a_group_holds_more_than_the_groups_after_it_leave_it() {
+        let now = at("2026-11-12T09:00");
+        let on = |date: &str| Occurrence { start: at(&format!("{date}T00:00")), all_day: true };
+        let overdue = State::Overdue(on("2026-11-01"));
+        assert!(When::Overdue.holds(&overdue, Some(&on("2026-11-01")), &now));
+        assert!(
+            When::Today.holds(&overdue, Some(&on("2026-11-01")), &now),
+            "Overdue takes it first"
+        );
+        let soon = on("2026-11-14");
+        assert!(!When::Today.holds(&State::Quiet, Some(&soon), &now));
+        assert!(When::Within("3 days").holds(&State::Quiet, Some(&soon), &now));
+        assert!(When::Within("1 year").holds(&State::Quiet, Some(&soon), &now), "a wider span too");
+        assert!(When::Later.holds(&State::Quiet, Some(&soon), &now));
+        assert!(When::Missed.holds(&State::Quiet, None, &now));
+        assert!(When::Missed.holds(&State::Pending, None, &now), "Anytime takes a chore first");
     }
 
     /// Sticky reminders and chores are counted per topic; the rest are listed — all by urgency,

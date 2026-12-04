@@ -10,8 +10,19 @@ pub const DONE_SUFFIX: &str = "done";
 /// The folder of example files beside the topics, never read as reminders.
 pub const EXAMPLES_DIR: &str = "examples";
 
+/// What opens an annotation, where `#` opens a note: annotate's words for a setting's value or a
+/// reminder's timing — `#: monthly, on the 1st` — kept apart from what you write, and never shown
+/// in alerts (the developer's pick, 2026-12-04).
+pub const ANNOTATION: &str = "#:";
+
 /// The timing of a reminder that has none: a chore.
 pub const NO_TIMING: &str = "-";
+/// A chore's state, as the output says it: with no timing, it has no date to be late for — it
+/// waits until done. Never said of a dated reminder, which is due, or overdue.
+pub const PENDING: &str = "pending";
+/// A to-do's state once its date has gone by unmarked, never to come again: as the schedule groups
+/// it, and the marking form offers it — to mark done or skipped after all.
+pub const MISSED: &str = "missed";
 /// The short form for every day.
 pub const DAILY: &str = "daily";
 /// The short form for every month's last day.

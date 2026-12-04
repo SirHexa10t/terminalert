@@ -1,11 +1,15 @@
 //! A topic's file: its settings and its table of reminders, read — every problem in it placed on
 //! its line, and the rest still read — and edited, when a reminder is taken out of the table or
-//! put back.
+//! put back, a setting is set or written at its default, or annotations are written after the
+//! reminders and the settings.
 //!
 //! An edit changes the table's lines and nothing else, byte for byte: the table must be between
-//! `'''` marks, whose text in the file is exactly the value read; and the file must be as it was
-//! read when the edit is written, or the edit is refused rather than lose what changed.
+//! `'''` marks, whose text in the file is exactly the value read. Setting a setting changes its
+//! value — and the annotation after it, or a comment that says the value it had — or the line it
+//! is commented out on, and nothing else. Either way the file must be as it was read when the edit is written, or
+//! the edit is refused rather than lose what changed.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -14,9 +18,10 @@ use jiff::civil::Date;
 use toml::Spanned;
 
 use crate::error::{Error, Result};
-use crate::row;
-use crate::settings::{self, Settings, Written};
+use crate::row::{self, Comment};
+use crate::settings::{self, Key, Settings, Written};
 use crate::timing::Timing;
+use crate::words;
 
 /// A topic: its file, read.
 #[derive(Debug, Clone)]
@@ -59,6 +64,42 @@ pub struct Problem {
     pub line: Option<usize>,
     /// What is wrong, said to the writer.
     pub message: String,
+}
+
+/// How many annotations an edit writes: on lines with no comment, over annotations that said
+/// other words, and over notes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Noted {
+    /// Written on a line that had no comment.
+    pub new: usize,
+    /// Written over an annotation that said other words — or a note that said these, as annotate
+    /// wrote them before annotations had a mark of their own.
+    pub refreshed: usize,
+    /// Written over a note of the user's.
+    pub replaced: usize,
+}
+
+impl Noted {
+    /// Every annotation written.
+    pub fn count(self) -> usize {
+        self.new + self.refreshed + self.replaced
+    }
+
+    /// Whether annotating a line with `words` writes over its `comment` — counted, when it does.
+    /// It does where there's none, and over an annotation of other words; over a note that says
+    /// the words, which it marks as the annotation it is; and over any other note only to
+    /// `replace` it.
+    fn writes(&mut self, comment: Option<Comment>, words: &str, replace: bool) -> bool {
+        let counted = match comment {
+            None => &mut self.new,
+            Some(comment) if comment.annotation && comment.text == words => return false,
+            Some(comment) if comment.annotation || comment.text == words => &mut self.refreshed,
+            Some(_) if replace => &mut self.replaced,
+            Some(_) => return false,
+        };
+        *counted += 1;
+        true
+    }
 }
 
 impl fmt::Display for Problem {
@@ -141,7 +182,7 @@ impl Topic {
             self.reminders.push(Reminder {
                 timing,
                 what: what.to_owned(),
-                note: row.note.map(str::to_owned),
+                note: row.comment.and_then(Comment::note).map(str::to_owned),
                 line: number,
                 row: line.to_owned(),
             });
@@ -151,9 +192,14 @@ impl Topic {
     /// The file's text with `reminder`'s line taken out of the table.
     pub fn without(&self, reminder: &Reminder) -> Result<String> {
         let table = self.table.clone().ok_or_else(|| self.not_editable())?;
+        let row = self.row_at(reminder, &table)?;
+        Ok(format!("{}{}", &self.text[..row.start], &self.text[row.end..]))
+    }
+
+    /// Where `reminder`'s row is in the `table`, its line break included — checked to be the row
+    /// read. A table's first or last line may share its line in the file with the `'''` marks.
+    fn row_at(&self, reminder: &Reminder, table: &Range<usize>) -> Result<Range<usize>> {
         let changed = || Error::Changed { path: self.path.clone() };
-        // The reminder's line within the table: a table's first or last line may share its line in
-        // the file with the `'''` marks.
         let line = line_range(&self.text, reminder.line).ok_or_else(changed)?;
         let row = line.start.max(table.start)..line.end.min(table.end);
         if row.start > row.end
@@ -161,7 +207,7 @@ impl Topic {
         {
             return Err(changed());
         }
-        Ok(format!("{}{}", &self.text[..row.start], &self.text[row.end..]))
+        Ok(row)
     }
 
     /// The file's text with `row` put back, at the end of the table.
@@ -174,6 +220,154 @@ impl Topic {
             format!("\n{row}")
         };
         Ok(format!("{}{added}{}", &self.text[..table.end], &self.text[table.end..]))
+    }
+
+    /// The file's text with an annotation written after each reminder `words` has one for — `1st
+    /// Rent  #: monthly, on the 1st` — and how many were written: where its row has no comment, or
+    /// an annotation of other words; over a note only as [`Noted::writes`] tells. They line up:
+    /// past the longest row they're written after, and as far as the comments the table has —
+    /// while a row parted by tabs, whose columns can't be counted, takes a tab before its own.
+    /// Nothing else changes.
+    pub fn with_notes(
+        &self,
+        words: impl Fn(&Reminder) -> Option<String>,
+        replace: bool,
+    ) -> Result<(String, Noted)> {
+        let mut noted = Noted::default();
+        let mut noting = Vec::new();
+        for reminder in &self.reminders {
+            let Some(words) = words(reminder) else { continue };
+            let comment = row::split(&reminder.row).and_then(|row| row.comment);
+            if noted.writes(comment, &words, replace) {
+                noting.push((reminder, comment.map(|comment| comment.at), words));
+            }
+        }
+        if noting.is_empty() {
+            return Ok((self.text.clone(), noted));
+        }
+        let table = self.table.clone().ok_or_else(|| self.not_editable())?;
+        let mut notes = Vec::new();
+        for (reminder, comment_at, words) in noting {
+            let row = self.row_at(reminder, &table)?;
+            let says = reminder.row[..comment_at.unwrap_or(reminder.row.len())].trim_end();
+            let end = row.start + reminder.row.len();
+            notes.push((NotePlace { after: row.start + says.len(), end }, words));
+        }
+        let mut line_start = table.start;
+        let mut commented = Vec::new();
+        for line in self.text[table.clone()].split_inclusive('\n') {
+            let row = row::split(line.trim_end_matches(['\n', '\r']));
+            commented.extend(row.and_then(|row| row.comment).map(|it| line_start + it.at));
+            line_start += line.len();
+        }
+        Ok((with_notes_at(&self.text, &notes, &commented), noted))
+    }
+
+    /// The file's text with an annotation written after each setting it writes — what `words` says
+    /// of it: `urgency = 4  #: pressing` — and how many were written, where [`Noted::writes`] tells,
+    /// as after a reminder ([`Topic::with_notes`]). They line up past the longest setting they're
+    /// written after, and as far as the settings' comments are.
+    pub fn with_setting_notes(
+        &self,
+        words: impl Fn(Key) -> String,
+        replace: bool,
+    ) -> Result<(String, Noted)> {
+        let written = self.written()?;
+        let mut noted = Noted::default();
+        let (mut notes, mut commented) = (Vec::new(), Vec::new());
+        // Every key, in the template's order.
+        for (key, _) in self.settings.values() {
+            let Some(value) = written.value_at(key) else { continue };
+            let (end, hash) = after_value(&self.text, value.end);
+            let comment = hash.map(|at| Comment::read(&self.text[at..end], at));
+            let words = words(key);
+            commented.extend(hash);
+            if noted.writes(comment, &words, replace) {
+                notes.push((NotePlace { after: value.end, end }, words));
+            }
+        }
+        Ok((with_notes_at(&self.text, &notes, &commented), noted))
+    }
+
+    /// Whether its settings can be set in its file — if not, the error setting one would meet: they
+    /// are found in its text, which must read as TOML for that.
+    pub fn check_settable(&self) -> Result<()> {
+        self.written().map(|_| ())
+    }
+
+    /// The file's text with its settings as `wanted`. Each that differs from what it reads is
+    /// written over its value, where the file writes one; else on the line that has it commented
+    /// out — `# notice = "1 day"`, as a new topic's file has each — taken out of its comment; else
+    /// on a line of its own, after the last setting the file writes, or before its table. The
+    /// annotation after a value — or a comment saying what `words` say of the value it had — then
+    /// says what they say of the value set: `urgency = 4  # pressing`, set to 5, says `# ASAP`.
+    /// Nothing else changes: any other comment stays, and the rest of the file byte for byte.
+    pub fn with_settings(
+        &self,
+        wanted: &Settings,
+        words: impl Fn(Key, &Settings) -> String,
+    ) -> Result<String> {
+        let written = self.written()?;
+        let changes = wanted.differing_from(&self.settings);
+        let mut edits = self.setting_edits(&written, &changes);
+        for (key, _) in &changes {
+            let Some(value) = written.value_at(*key) else { continue };
+            let (end, Some(hash)) = after_value(&self.text, value.end) else { continue };
+            let comment = Comment::read(&self.text[hash..end], hash);
+            if comment.annotation || comment.text == words(*key, &self.settings) {
+                let mark = if comment.annotation { words::ANNOTATION } else { "#" };
+                edits.push((hash..end, format!("{mark} {}", words(*key, wanted))));
+            }
+        }
+        Ok(edited(&self.text, edits))
+    }
+
+    /// The file's text with each setting it doesn't write — a wrong value is written — at its
+    /// default, as [`Topic::with_settings`] writes a setting; and how many.
+    pub fn with_defaults(&self) -> Result<(String, usize)> {
+        let written = self.written()?;
+        let missing: Vec<(Key, String)> = settings::defaults()
+            .values()
+            .into_iter()
+            .filter(|(key, _)| written.value_at(*key).is_none())
+            .collect();
+        let edits = self.setting_edits(&written, &missing);
+        Ok((edited(&self.text, edits), missing.len()))
+    }
+
+    /// The edits writing `values` — each a setting's key, and its value as TOML — into the file
+    /// `written` reads: over the setting's value, where it writes one; else on the line that has it
+    /// commented out, out of its comment; else on a line of its own, after the last setting the
+    /// file writes, or before its table.
+    fn setting_edits(&self, written: &Written, values: &[(Key, String)]) -> Vec<Edit> {
+        let table = written.pending.as_ref().map(Spanned::span);
+        let newline = if self.text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut edits = Vec::new();
+        let mut added = String::new();
+        for (key, value) in values {
+            if let Some(at) = written.value_at(*key) {
+                edits.push((at, value.clone()));
+            } else if let Some(edit) = commented_out(&self.text, key.name(), value, table.as_ref())
+            {
+                edits.push(edit);
+            } else {
+                added.push_str(&format!("{} = {value}{newline}", key.name()));
+            }
+        }
+        if !added.is_empty() {
+            let at = new_settings_at(&self.text, written.settings_end(), table.as_ref());
+            if at == self.text.len() && !self.text.is_empty() && !self.text.ends_with('\n') {
+                added.insert_str(0, newline);
+            }
+            edits.push((at..at, added));
+        }
+        edits
+    }
+
+    /// The file's settings and table as it writes them, each where it is.
+    fn written(&self) -> Result<Written> {
+        toml::from_str(&self.text)
+            .map_err(|_| Error::SettingsUnreadable { path: self.path.clone() })
     }
 
     /// Write `new` over the file — once it is checked to be as it was read: an edit made to it
@@ -216,6 +410,58 @@ impl Topic {
     }
 }
 
+/// An edit of a file's text: the text in the range, replaced.
+type Edit = (Range<usize>, String);
+
+/// `text` with each of `edits` made — from the end back, so each edit's place is still where it was
+/// read; at one place, what is written over goes before what is put in.
+fn edited(text: &str, mut edits: Vec<Edit>) -> String {
+    edits.sort_by_key(|(at, _)| std::cmp::Reverse((at.start, at.end)));
+    let mut text = text.to_owned();
+    for (at, with) in edits {
+        text.replace_range(at, &with);
+    }
+    text
+}
+
+/// Where a note goes on a line: after what the line says, which ends at `after` — its row, or its
+/// setting's value — over the rest of the line, to `end`: spaces, or the note it replaces.
+struct NotePlace {
+    after: usize,
+    end: usize,
+}
+
+/// `text` with each of `notes` written in its place as an annotation — `  #: words` — lined up:
+/// past the longest line they're written on, and as far as the comments already there, whose `#`s
+/// are at `commented`. Columns count from the start of their line in the file, which a table's
+/// first row may share with its `'''` marks; a line parted by tabs, whose columns can't be counted,
+/// takes a tab before its annotation.
+fn with_notes_at(text: &str, notes: &[(NotePlace, String)], commented: &[usize]) -> String {
+    let column = |at: usize| {
+        let line = &text[text[..at].rfind('\n').map_or(0, |newline| newline + 1)..at];
+        (!line.contains('\t')).then(|| line.chars().count())
+    };
+    let past_lines =
+        notes.iter().filter_map(|(place, _)| column(place.after).map(|width| width + 2));
+    let aligned =
+        past_lines.chain(commented.iter().filter_map(|&at| column(at))).max().unwrap_or(0);
+    let edits = notes.iter().map(|(place, words)| {
+        let gap = column(place.after).map_or("\t".to_owned(), |width| " ".repeat(aligned - width));
+        (place.after..place.end, format!("{gap}{} {words}", words::ANNOTATION))
+    });
+    edited(text, edits.collect())
+}
+
+/// The rest of the line a setting's value ends on, at `value_end`: where the line ends, before its
+/// break — and where a comment on it starts, its `#`, if one does.
+fn after_value(text: &str, value_end: usize) -> (usize, Option<usize>) {
+    let mut end = text[value_end..].find('\n').map_or(text.len(), |newline| value_end + newline);
+    if end > value_end && text[..end].ends_with('\r') {
+        end -= 1;
+    }
+    (end, text[value_end..end].find('#').map(|hash| value_end + hash))
+}
+
 /// What a row with the wrong number of columns is told.
 fn columns_wrong(count: usize) -> String {
     if count == 1 {
@@ -245,6 +491,50 @@ fn locate(text: &str, pending: &Spanned<String>) -> (Option<Range<usize>>, usize
         .then(|| start..span.end - 3)
         .filter(|range| text[range.clone()] == **pending.get_ref());
     (table, line_of(text, start))
+}
+
+/// The line of `text` that has the setting `key` commented out — `# notice = "1 day"` — outside
+/// the `table`, and that line with `value` set, out of its comment: what follows the value, a
+/// comment, stays.
+fn commented_out(
+    text: &str,
+    key: &str,
+    value: &str,
+    table: Option<&Range<usize>>,
+) -> Option<(Range<usize>, String)> {
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let at = start..start + line.trim_end_matches(['\n', '\r']).len();
+        start += line.len();
+        if table.is_some_and(|table| table.contains(&at.start)) {
+            continue;
+        }
+        let Some(setting) = text[at.clone()].trim_start().strip_prefix('#').map(str::trim_start)
+        else {
+            continue;
+        };
+        let Ok(set) = toml::from_str::<BTreeMap<String, Spanned<toml::Value>>>(setting) else {
+            continue;
+        };
+        if set.len() == 1
+            && let Some(was) = set.get(key)
+        {
+            let was = was.span();
+            return Some((at, format!("{}{value}{}", &setting[..was.start], &setting[was.end..])));
+        }
+    }
+    None
+}
+
+/// Where a setting the file doesn't write yet goes, on a line of its own: after the line of the
+/// last setting it writes, which ends at `settings_end`; else before the `table`'s line; else at
+/// the end.
+fn new_settings_at(text: &str, settings_end: Option<usize>, table: Option<&Range<usize>>) -> usize {
+    match (settings_end, table) {
+        (Some(end), _) => text[end..].find('\n').map_or(text.len(), |at| end + at + 1),
+        (None, Some(table)) => text[..table.start].rfind('\n').map_or(0, |at| at + 1),
+        (None, None) => text.len(),
+    }
 }
 
 /// The line `offset` is on, from 1.
@@ -376,6 +666,326 @@ mod tests {
         let topic = parsed("pending = '''\n-  never closed\n");
         assert_eq!(topic.problems.len(), 1, "{:?}", topic.problems);
         assert!(topic.reminders.is_empty());
+    }
+
+    /// What the tests say of a setting: urgency's word — `pressing` — and any other's value.
+    fn said(key: Key, settings: &Settings) -> String {
+        match key {
+            Key::Urgency => settings.urgency.word().to_owned(),
+            _ => settings.values().into_iter().find(|(each, _)| *each == key).unwrap().1,
+        }
+    }
+
+    /// The settings of a bills file, all but one changed.
+    fn changed(topic: &Topic, notice: &str, urgency: i64) -> Settings {
+        Settings {
+            notice: settings::notice(notice).unwrap(),
+            urgency: settings::Urgency::new(urgency).unwrap(),
+            ..topic.settings.clone()
+        }
+    }
+
+    /// A setting the file writes is set over its value — a comment after it that says the value it
+    /// had then says the value set; any other stays — and nothing else in the file changes; the
+    /// result reads as the settings asked for.
+    #[test]
+    fn a_setting_is_set_over_its_value() {
+        let text = "# Bills\n\nrecurring = true\nnotice = \"5 days\"  # the bank's\nsticky = true  # till paid\nurgency = 4      #pressing \n\npending = '''\n1st  Rent\n'''\n";
+        let topic = parsed(text);
+        let wanted = changed(&topic, "2 weeks", 5);
+        let set = topic.with_settings(&wanted, said).unwrap();
+        assert_eq!(
+            set,
+            "# Bills\n\nrecurring = true\nnotice = \"2 weeks\"  # the bank's\nsticky = true  # till paid\nurgency = 5      # ASAP\n\npending = '''\n1st  Rent\n'''\n"
+        );
+        let read = parsed(&set);
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert!(read.settings.differing_from(&wanted).is_empty());
+        assert_eq!(read.reminders.len(), 1);
+    }
+
+    /// A setting the file has commented out is set on that line, out of its comment — never on
+    /// one in the table; one it has nowhere goes on a line of its own: after the settings the
+    /// file writes, else before its table, else at its end.
+    #[test]
+    fn a_setting_the_file_lacks_is_uncommented_or_added() {
+        let text = "# car.toml\n# recurring = false   # true: they repeat\n#notice = \"1 day\"\n\npending = '''\n# urgency = 3\n'''\n";
+        let topic = parsed(text);
+        let wanted = Settings { recurring: true, ..changed(&topic, "3 days", 4) };
+        assert_eq!(
+            topic.with_settings(&wanted, said).unwrap(),
+            "# car.toml\nrecurring = true   # true: they repeat\nnotice = \"3 days\"\n\nurgency = 4\npending = '''\n# urgency = 3\n'''\n"
+        );
+        let sticky = |text: &str| {
+            let topic = parsed(text);
+            topic.with_settings(&Settings { sticky: true, ..topic.settings.clone() }, said).unwrap()
+        };
+        assert_eq!(
+            sticky("urgency = 1   # whenever\n\npending = '''\n-  Fix\n'''\n"),
+            "urgency = 1   # whenever\nsticky = true\n\npending = '''\n-  Fix\n'''\n",
+            "after the settings it writes"
+        );
+        assert_eq!(sticky(""), "sticky = true\n");
+        assert_eq!(sticky("# no table"), "# no table\nsticky = true\n", "at its end, on a line");
+        assert_eq!(
+            sticky("pending = \"\"\"\n-  Fix\n\"\"\"\n"),
+            "sticky = true\npending = \"\"\"\n-  Fix\n\"\"\"\n",
+            "whatever marks the table, it isn't touched"
+        );
+    }
+
+    /// A file with Windows line ends keeps them, on the lines set and the lines added alike — and
+    /// a setting's annotation, of whatever words, says the value set.
+    #[test]
+    fn a_setting_keeps_the_file_s_line_ends() {
+        let topic = parsed(
+            "# sticky = false\r\nurgency = 1  #: soon\r\n\r\npending = '''\r\n-  Fix\r\n'''\r\n",
+        );
+        let wanted = Settings {
+            sticky: true,
+            recurring: true,
+            urgency: settings::Urgency::new(2).unwrap(),
+            ..topic.settings.clone()
+        };
+        assert_eq!(
+            topic.with_settings(&wanted, said).unwrap(),
+            "sticky = true\r\nurgency = 2  #: can-wait\r\nrecurring = true\r\n\r\npending = '''\r\n-  Fix\r\n'''\r\n"
+        );
+    }
+
+    /// Each setting the file doesn't write is written at its default — out of its comment where
+    /// it's commented out, else after the settings it writes — a wrong value counting as written;
+    /// a file writing every one is as it was.
+    #[test]
+    fn the_settings_a_file_leaves_out_are_written_at_their_defaults() {
+        let topic =
+            parsed("# Bills\n# sticky = true   # till paid\nurgency = 9\npending = '''\n'''\n");
+        assert_eq!(
+            topic.with_defaults().unwrap(),
+            (
+                "# Bills\nsticky = false   # till paid\nurgency = 9\nrecurring = false\nnotice = \"1 day\"\npending = '''\n'''\n"
+                    .to_owned(),
+                3
+            )
+        );
+        let full = parsed(&topic.with_defaults().unwrap().0);
+        assert_eq!(full.with_defaults().unwrap(), (full.text.clone(), 0));
+        let broken = parsed("recurring = \n");
+        assert!(matches!(broken.with_defaults(), Err(Error::SettingsUnreadable { .. })));
+    }
+
+    /// Each setting the file writes gets an annotation, what the words say of it, after its value —
+    /// lined up past the longest setting annotated and as far as the settings' comments are; a
+    /// setting with a note keeps it. Its line's end, and the rest of the file, stay byte for byte;
+    /// annotated, there's nothing more to write.
+    #[test]
+    fn settings_are_annotated_after_their_values_lined_up() {
+        let topic = parsed(concat!(
+            "# Bills: settings, then reminders\r\n",
+            "recurring = true\r\n",
+            "notice = \"5 days\"   \r\n",
+            "sticky = true    # till paid\r\n",
+            "\r\n",
+            "pending = '''\r\n",
+            "1st  Rent\r\n",
+            "'''\r\n",
+            "urgency = 4\r\n",
+        ));
+        let (text, noted) =
+            topic.with_setting_notes(|key| said(key, &topic.settings), false).unwrap();
+        assert_eq!(
+            text,
+            concat!(
+                "# Bills: settings, then reminders\r\n",
+                "recurring = true   #: true\r\n",
+                "notice = \"5 days\"  #: \"5 days\"\r\n",
+                "sticky = true    # till paid\r\n",
+                "\r\n",
+                "pending = '''\r\n",
+                "1st  Rent\r\n",
+                "'''\r\n",
+                "urgency = 4        #: pressing\r\n",
+            )
+        );
+        assert_eq!(noted, Noted { new: 3, refreshed: 0, replaced: 0 });
+        let again = parsed(&text);
+        assert_eq!(
+            again.with_setting_notes(|key| said(key, &again.settings), false).unwrap(),
+            (text, Noted::default())
+        );
+        let broken = parsed("recurring = \n");
+        assert!(matches!(
+            broken.with_setting_notes(|_| String::new(), false),
+            Err(Error::SettingsUnreadable { .. })
+        ));
+    }
+
+    /// An annotation of other words is refreshed, and a note saying the words becomes the
+    /// annotation it is; a note saying anything else — an empty one too — is written over only to
+    /// replace it.
+    #[test]
+    fn settings_annotations_are_refreshed_and_notes_replaced_only_when_asked() {
+        let text = "recurring = true # yes\nsticky = true  #\nnotice = \"5 days\"  #: \"1 day\"\nurgency = 4        #  pressing\n";
+        let topic = parsed(text);
+        let words = |key| said(key, &topic.settings);
+        let (kept, noted) = topic.with_setting_notes(words, false).unwrap();
+        assert_eq!(
+            kept,
+            "recurring = true # yes\nsticky = true  #\nnotice = \"5 days\"  #: \"5 days\"\nurgency = 4        #: pressing\n"
+        );
+        assert_eq!(noted, Noted { new: 0, refreshed: 2, replaced: 0 });
+        let (replaced, noted) = topic.with_setting_notes(words, true).unwrap();
+        assert_eq!(
+            replaced,
+            "recurring = true   #: true\nsticky = true      #: true\nnotice = \"5 days\"  #: \"5 days\"\nurgency = 4        #: pressing\n"
+        );
+        assert_eq!(noted, Noted { new: 0, refreshed: 2, replaced: 2 });
+    }
+
+    /// Each reminder its words give an annotation gets one, after its row — lined up past the
+    /// longest row annotated and as far as the comments the table has; a row parted by tabs takes
+    /// a tab before its own. A row with a note, an empty `#` too, and a reminder the words give
+    /// none, keep their rows; everything else stays byte for byte.
+    #[test]
+    fn reminders_are_annotated_after_their_rows_lined_up() {
+        let topic = parsed(concat!(
+            "recurring = true\n",
+            "pending = '''\n",
+            "# Timing          Reminder\n",
+            "1st               Rent\n",
+            "last              Electricity    # 5% off\n",
+            "mon\tTrash\n",
+            "20th  Gym  #\n",
+            "* * 9 2-12/2 *    Water\n",
+            "15th  Skip\n",
+            "'''\n",
+        ));
+        let words =
+            |reminder: &Reminder| (reminder.what != "Skip").then(|| reminder.what.to_lowercase());
+        assert_eq!(
+            topic.with_notes(words, false).unwrap(),
+            (
+                concat!(
+                    "recurring = true\n",
+                    "pending = '''\n",
+                    "# Timing          Reminder\n",
+                    "1st               Rent           #: rent\n",
+                    "last              Electricity    # 5% off\n",
+                    "mon\tTrash\t#: trash\n",
+                    "20th  Gym  #\n",
+                    "* * 9 2-12/2 *    Water          #: water\n",
+                    "15th  Skip\n",
+                    "'''\n",
+                )
+                .to_owned(),
+                Noted { new: 3, refreshed: 0, replaced: 0 }
+            )
+        );
+        let annotated = parsed(&topic.with_notes(words, false).unwrap().0);
+        assert_eq!(annotated.reminders[0].note, None, "an annotation is no note");
+        assert_eq!(annotated.reminders[1].note.as_deref(), Some("5% off"));
+    }
+
+    /// An annotation of other words is refreshed, and a note saying the words becomes the
+    /// annotation it is — in line with the comments the table had; a note saying anything else,
+    /// an empty one too, is written over only to replace it; a reminder the words give none keeps
+    /// its row.
+    #[test]
+    fn annotations_are_refreshed_and_notes_replaced_only_when_asked() {
+        let topic = parsed(concat!(
+            "recurring = true\n",
+            "pending = '''\n",
+            "1st   Rent         #: weekly\n",
+            "20th  Gym  #\n",
+            "mon   Trash    # trash\n",
+            "last\tPower\t# old\n",
+            "15th  Skip  # mine\n",
+            "'''\n",
+        ));
+        let words =
+            |reminder: &Reminder| (reminder.what != "Skip").then(|| reminder.what.to_lowercase());
+        let (kept, noted) = topic.with_notes(words, false).unwrap();
+        assert_eq!(
+            kept,
+            concat!(
+                "recurring = true\n",
+                "pending = '''\n",
+                "1st   Rent         #: rent\n",
+                "20th  Gym  #\n",
+                "mon   Trash        #: trash\n",
+                "last\tPower\t# old\n",
+                "15th  Skip  # mine\n",
+                "'''\n",
+            )
+        );
+        assert_eq!(noted, Noted { new: 0, refreshed: 2, replaced: 0 });
+        let (replaced, noted) = topic.with_notes(words, true).unwrap();
+        assert_eq!(
+            replaced,
+            concat!(
+                "recurring = true\n",
+                "pending = '''\n",
+                "1st   Rent         #: rent\n",
+                "20th  Gym          #: gym\n",
+                "mon   Trash        #: trash\n",
+                "last\tPower\t#: power\n",
+                "15th  Skip  # mine\n",
+                "'''\n",
+            )
+        );
+        assert_eq!(noted, Noted { new: 0, refreshed: 2, replaced: 2 });
+    }
+
+    /// A table's line ends stay, and its first row — written on the `'''` line — counts that
+    /// line's start toward its column.
+    #[test]
+    fn notes_keep_line_ends_and_count_from_the_line_s_start() {
+        let topic = parsed("recurring = true\r\npending = '''1st  Rent\r\n20th  Gym\r\n'''\r\n");
+        let (text, noted) =
+            topic.with_notes(|reminder| Some(reminder.what.clone()), false).unwrap();
+        assert_eq!(
+            text,
+            "recurring = true\r\npending = '''1st  Rent  #: Rent\r\n20th  Gym               #: Gym\r\n'''\r\n"
+        );
+        assert_eq!(noted.count(), 2);
+    }
+
+    /// With nothing to note, the text is as it was — whatever its table; something to note in a
+    /// table that isn't between `'''` marks can't be written, and says so.
+    #[test]
+    fn notes_need_a_table_they_can_write_in() {
+        let text = "recurring = true\npending = \"\"\"\n1st  Rent  # due\n\"\"\"\n";
+        let topic = parsed(text);
+        assert_eq!(
+            topic.with_notes(|_| Some("x".into()), false).unwrap(),
+            (text.to_owned(), Noted::default())
+        );
+        let unwritable = parsed("recurring = true\npending = \"\"\"\n1st  Rent\n\"\"\"\n");
+        assert!(matches!(
+            unwritable.with_notes(|_| Some("x".into()), false),
+            Err(Error::NotEditable { .. })
+        ));
+    }
+
+    /// Settings as the file has them change nothing; a file that doesn't read as TOML has no
+    /// settings to set, and says so.
+    #[test]
+    fn settings_are_set_only_where_they_differ_and_can_be_found() {
+        let text = "urgency = 9\npending = '''\n-  Fix\n'''\n";
+        let topic = parsed(text);
+        assert_eq!(
+            topic.with_settings(&topic.settings, said).unwrap(),
+            text,
+            "a wrong value stays"
+        );
+        assert!(topic.check_settable().is_ok());
+        let broken = parsed("recurring = \npending = '''\n'''\n");
+        assert!(matches!(broken.check_settable(), Err(Error::SettingsUnreadable { .. })));
+        let wanted = Settings { sticky: true, ..broken.settings.clone() };
+        assert!(matches!(
+            broken.with_settings(&wanted, said),
+            Err(Error::SettingsUnreadable { .. })
+        ));
     }
 
     /// Taking a reminder out changes its line and nothing else; putting it back adds it at the end.

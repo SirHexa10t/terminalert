@@ -87,7 +87,7 @@ impl Occurrence {
 }
 
 /// A recorded round's key, as a date and time (a day's key, at its start).
-fn parse_key(key: &str) -> Option<DateTime> {
+pub(crate) fn parse_key(key: &str) -> Option<DateTime> {
     key.parse::<DateTime>()
         .ok()
         .or_else(|| key.parse::<Date>().ok().map(|date| date.at(0, 0, 0, 0)))

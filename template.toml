@@ -7,6 +7,8 @@
 # * Columns are split by 2 or more spaces (or a tab); a single space stays inside a column:
 #   "2026-11-20 10:30" is one timing, "Pay invoice #1234" one reminder
 # * `#` starts a comment: a whole line, or a column of its own — the reminder's note ("Dentist  # bring the X-rays")
+# * `#:` starts an annotation instead: a setting's value or a reminder's timing in words, as `terminalert annotate`
+#   writes it and keeps it current — never shown in alerts ("1st  Rent  #: monthly, on the 1st")
 
 
 #### FIELDS ####
@@ -26,6 +28,7 @@ urgency = 3         # (default) optional: reminders are ordered by it
 #   Timing     when the reminder is due (below)
 #   Reminder   what to remind of — each one once per file
 #   # note     (optional) anything more — a second deadline, a word to yourself; shown in its alert
+#   #: words   (optional) the timing in words, written by `terminalert annotate` — never shown
 
 # Timings — MONTH BEFORE DAY:
 #   2026-11-20          on 2026-11-20 (in a recurring file: yearly, on November 20th, since 2026)

@@ -2,9 +2,10 @@
 //! `bills.toml` — terminalert's alone, never the user's to write.
 //!
 //! A to-do's reminder, marked, moves there whole, out of the topic's file. A recurring reminder's
-//! round, marked, is recorded there while the reminder stays: one entry a reminder, found by what
-//! it says, and overwritten each round. Every entry says when it was marked, and how: done, or
-//! skipped.
+//! round, marked, is recorded there while the reminder stays, found by what it says: its rounds
+//! from its latest date on — that date's, and any marked ahead of time — older ones dropped as
+//! the next is marked (see [`crate::marking`]). Every entry says when it was marked, and how: done,
+//! or skipped.
 
 use std::io;
 use std::path::{Path, PathBuf};

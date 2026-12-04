@@ -1,29 +1,61 @@
 //! A table line, split into its columns by `table_formatter`'s rule: two or more spaces, or a
 //! tab, between columns — so a single space stays inside one (`2026-11-20 10:30`, `Pay invoice
-//! #1234`). A column starting with `#` is the note, and runs to the end of the line.
+//! #1234`). A column starting with `#` is the line's comment, and runs to the end of the line: the
+//! reminder's note — or, opened by `#:`, an annotation.
 
-/// A line's columns, and its note.
+use crate::words;
+
+/// A line's columns, and its comment.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Row<'a> {
-    /// The columns before the note.
+    /// The columns before the comment.
     pub columns: Vec<&'a str>,
-    /// The note: what follows a column's opening `#`, to the end of the line. `None` for a line
-    /// without one, or with nothing after its `#`.
-    pub note: Option<&'a str>,
+    /// Its comment, when a column opens with `#`.
+    pub comment: Option<Comment<'a>>,
+}
+
+/// A comment after a reminder's row or a setting's value, from its `#` to the end of the line: a
+/// note — what you write — or an annotation, annotate's words, opened by `#:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Comment<'a> {
+    /// Where its `#` is, in bytes, in the text it was read from.
+    pub at: usize,
+    /// What it says after its `#` — or its `#:` — trimmed: nothing, for a bare `#`.
+    pub text: &'a str,
+    /// Whether it is an annotation rather than a note.
+    pub annotation: bool,
+}
+
+impl<'a> Comment<'a> {
+    /// The comment `text` is — it opens with `#` — at `at`.
+    pub(crate) fn read(text: &'a str, at: usize) -> Comment<'a> {
+        let (text, annotation) = match text.strip_prefix(words::ANNOTATION) {
+            Some(words) => (words, true),
+            None => (text.strip_prefix('#').unwrap_or(text), false),
+        };
+        Comment { at, text: text.trim(), annotation }
+    }
+
+    /// What it says, when it is a note — none for an annotation, or a bare `#`.
+    pub(crate) fn note(self) -> Option<&'a str> {
+        (!self.annotation && !self.text.is_empty()).then_some(self.text)
+    }
 }
 
 /// The columns of `line` — `None` for a line that holds no reminder: a blank one, or a comment (a
 /// `#` first).
 pub(crate) fn split(line: &str) -> Option<Row<'_>> {
+    let indent = line.len() - line.trim_start().len();
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    let mut row = Row { columns: Vec::new(), note: None };
+    let mut row = Row { columns: Vec::new(), comment: None };
     let mut rest = line;
     loop {
-        if let Some(note) = rest.strip_prefix('#') {
-            row.note = Some(note.trim()).filter(|note| !note.is_empty());
+        if rest.starts_with('#') {
+            // `rest` is always what is left of `line`, its end.
+            row.comment = Some(Comment::read(rest, indent + line.len() - rest.len()));
             return Some(row);
         }
         let (column, after) = match separator(rest) {
@@ -67,7 +99,7 @@ mod tests {
 
     fn columns(line: &str) -> (Vec<&str>, Option<&str>) {
         let row = split(line).expect("a reminder's line");
-        (row.columns, row.note)
+        (row.columns, row.comment.and_then(Comment::note))
     }
 
     /// Two spaces or more, or a tab, part columns; one space stays inside a column.
@@ -96,6 +128,24 @@ mod tests {
         assert_eq!(columns("-  Fix it  #tight"), (vec!["-", "Fix it"], Some("tight")));
     }
 
+    /// A column opening with `#:` is an annotation, not a note — an empty one too — while `#`
+    /// with anything else after it is a note.
+    #[test]
+    fn a_column_opening_with_hash_colon_is_an_annotation() {
+        fn comment(line: &str) -> Comment<'_> {
+            split(line).expect("a reminder's line").comment.unwrap()
+        }
+        let annotation = comment("1st  Rent  #:  monthly, on the 1st ");
+        assert_eq!((annotation.text, annotation.annotation), ("monthly, on the 1st", true));
+        assert_eq!(annotation.note(), None, "never a note");
+        assert_eq!(
+            (comment("1st  Rent  #:").text, comment("1st  Rent  #:").annotation),
+            ("", true)
+        );
+        assert_eq!(comment("1st  Rent  # :)").note(), Some(":)"), "a note opening with a colon");
+        assert_eq!(Comment::read("#: soon", 9), Comment { at: 9, text: "soon", annotation: true });
+    }
+
     /// Blank lines and comments hold no reminder; indentation and trailing space don't count.
     #[test]
     fn blank_lines_and_comments_hold_no_reminder() {
@@ -103,6 +153,19 @@ mod tests {
             assert_eq!(split(nothing), None, "{nothing:?}");
         }
         assert_eq!(columns("   mon   Trash   "), (vec!["mon", "Trash"], None));
+    }
+
+    /// A comment's place is where its `#` is in the line as written, indentation counted — an
+    /// empty one has one too, and a `#` inside a column is no comment's.
+    #[test]
+    fn a_comment_s_place_is_its_hash_s() {
+        let at = |line: &str| split(line).expect("a reminder's line").comment.map(|it| it.at);
+        assert_eq!(at("1st  Rent   # x"), Some(12));
+        assert_eq!(at("  1st  Rent   # x"), Some(14), "indented");
+        assert_eq!(at("-  Fix it  #"), Some(11), "an empty note");
+        assert_eq!(at("-  Pay invoice #1234"), None);
+        assert_eq!(at("mon\tTrash\t# by the gate"), Some(10));
+        assert_eq!(at("1st  Rent  #: monthly"), Some(11), "an annotation's");
     }
 
     /// More than two columns stay apart, for the reader to report.

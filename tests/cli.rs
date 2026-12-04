@@ -133,12 +133,13 @@ fn show_tells_a_broken_file_briefly() {
     assert_eq!(shown.status.code(), Some(1));
 }
 
-/// The schedule spells every timing out, with its next dates and every problem in full.
+/// With --words, the schedule spells every timing out, with its next dates and every problem in
+/// full.
 #[test]
 fn schedule_spells_timings_out() {
     let folder = Folder::new("schedule");
     folder.write("bills.toml", "recurring = true\nsticky = true\nurgency = 4\npending = '''\n* * 9 2-12/2 *  Water\n* * 32 * *  Broken\n'''\n");
-    let schedule = folder.run(&["schedule", "bills"]);
+    let schedule = folder.run(&["schedule", "bills", "--words"]);
     let said = stdout(&schedule);
     assert!(
         said.starts_with("bills.toml — recurring, sticky, notice 1 day, urgency 4 (pressing)\n"),
@@ -148,6 +149,186 @@ fn schedule_spells_timings_out() {
     assert!(said.contains("next: "), "{said}");
     assert!(said.contains("  line 6: can't read the cron `* * 32 * *`"), "{said}");
     assert_eq!(schedule.status.code(), Some(1));
+}
+
+/// The schedule groups the reminders by when they come next — a title over each group, empty
+/// groups left out — then tells every file's problems, in full. The topics named alone are
+/// grouped the same way; when they're one topic, its name isn't on every row.
+#[test]
+fn schedule_groups_every_reminder_by_when_it_comes() {
+    let folder = Folder::new("grouped");
+    folder.write(
+        "deadlines.toml",
+        &format!("sticky = true\npending = '''\n{}  Report\n'''\n", full_date(-3)),
+    );
+    folder.write(
+        "appointments.toml",
+        &format!(
+            "pending = '''\n{}  Dentist  # bring the X-rays\n{}  Optician\n{}  Vet\n'''\n",
+            full_date(0),
+            full_date(20),
+            full_date(-2)
+        ),
+    );
+    folder.write("housefix.toml", "pending = '''\n-  Fix the door\n'''\n");
+    let schedule = |args: &[&str]| {
+        let schedule = folder.run(args);
+        let said = stdout(&schedule);
+        let lines: Vec<String> = said
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let titles: Vec<String> =
+            said.lines().filter(|line| !line.starts_with(' ')).map(str::to_owned).collect();
+        (schedule.status.code(), said, lines, titles)
+    };
+    let (code, said, lines, titles) = schedule(&["schedule"]);
+    assert_eq!(titles, ["Overdue", "Today", "Within 1 month", "Anytime", "Missed"], "{said}");
+    let row = |after: &str| lines[lines.iter().position(|line| line == after).unwrap() + 1].clone();
+    assert!(row("Overdue").starts_with("since ") && row("Overdue").contains(&full_date(-3)));
+    assert!(row("Overdue").ends_with(" deadlines Report"), "{said}");
+    assert_eq!(row("Today"), "today appointments Dentist bring the X-rays");
+    assert!(row("Within 1 month").starts_with("in 20 days · "), "{said}");
+    assert!(row("Within 1 month").ends_with(&format!("{} appointments Optician", full_date(20))));
+    assert_eq!(row("Anytime"), "- housefix Fix the door");
+    assert!(row("Missed").ends_with(&format!("{} appointments Vet", full_date(-2))), "{said}");
+    assert_eq!(code, Some(0));
+    let (code, said, lines, titles) = schedule(&["schedule", "appointments"]);
+    assert_eq!(titles, ["Today", "Within 1 month", "Missed"], "{said}");
+    let row = |after: &str| lines[lines.iter().position(|line| line == after).unwrap() + 1].clone();
+    assert_eq!(row("Today"), "today Dentist bring the X-rays", "no topic column");
+    assert!(row("Missed").ends_with(&format!(" {} Vet", full_date(-2))), "{said}");
+    assert!(!said.contains("appointments"), "{said}");
+    assert_eq!(code, Some(0));
+    folder.write("bills.toml", "recurring = true\npending = '''\n-  Rent\n'''\n");
+    let broken = folder.run(&["schedule"]);
+    assert!(
+        stdout(&broken).ends_with("Problems\n  bills.toml, line 3: `-` (no timing) is for to-do files: in a recurring file, a reminder needs a timing to come back by\n"),
+        "{}",
+        stdout(&broken)
+    );
+    assert_eq!(broken.status.code(), Some(1));
+}
+
+/// `annotate` writes each setting's value and each reminder's timing in words after it, as an
+/// annotation — `#:` — where its line has no comment yet, lined up with the comments there, in the
+/// topics named or --all of them; it leaves a line with a note, and a chore. Once done, there's
+/// nothing more to annotate. It's told which topics, or --all, not both. A table it can't write
+/// says so; a row it can't read is told.
+#[test]
+fn annotate_writes_settings_and_timings_in_words_where_lines_have_none() {
+    let folder = Folder::new("annotate");
+    folder.write(
+        "bills.toml",
+        "recurring = true\npending = '''\n1st  Rent\nlast  Power  # by the 25th\n'''\n",
+    );
+    folder.write("routine.toml", "recurring = true\npending = '''\nmon  Trash\n'''\n");
+    folder.write("housefix.toml", "pending = '''\n-  Fix the door\n'''\n");
+    let annotated = folder.run(&["annotate", "bills"]);
+    assert_eq!(
+        (stdout(&annotated), annotated.status.code()),
+        ("Annotated 1 setting and 1 reminder in bills.toml.\n".to_owned(), Some(0))
+    );
+    assert_eq!(
+        folder.read("bills.toml"),
+        "recurring = true  #: reminders repeat, each by its timing\npending = '''\n1st  Rent    #: monthly, on the 1st\nlast  Power  # by the 25th\n'''\n"
+    );
+    assert_eq!(folder.read("routine.toml"), "recurring = true\npending = '''\nmon  Trash\n'''\n");
+    assert_eq!(
+        stdout(&folder.run(&["annotate", "--all"])),
+        "Annotated 1 setting and 1 reminder in routine.toml.\n"
+    );
+    assert_eq!(folder.read("housefix.toml"), "pending = '''\n-  Fix the door\n'''\n", "a chore");
+    let again = folder.run(&["annotate", "-a"]);
+    assert_eq!(
+        (stdout(&again), again.status.code()),
+        (
+            "Nothing to annotate: every setting and timing is annotated already, or has a note of its own.\n"
+                .to_owned(),
+            Some(0)
+        )
+    );
+    for unclear in [&["annotate"][..], &["annotate", "bills", "--all"]] {
+        let refused = folder.run(unclear);
+        assert!(stderr(&refused).contains("--all"), "{unclear:?}: {}", stderr(&refused));
+        assert_eq!(refused.status.code(), Some(2), "{unclear:?}");
+    }
+    folder.write("quoted.toml", "recurring = true\npending = \"\"\"\nmon  Trash\n\"\"\"\n");
+    let unwritable = folder.run(&["annotate", "--all"]);
+    assert!(
+        stderr(&unwritable).contains("quoted.toml's table isn't between ''' marks"),
+        "{}",
+        stderr(&unwritable)
+    );
+    assert_eq!(unwritable.status.code(), Some(2));
+    let fresh = Folder::new("annotate_broken");
+    fresh.write("bills.toml", "recurring = true\npending = '''\n1st  Rent\n-  Gym\n'''\n");
+    fresh.write("unread.toml", "recurring = \npending = '''\n1st  Rent\n'''\n");
+    let broken = fresh.run(&["annotate", "--all"]);
+    assert_eq!(stdout(&broken), "Annotated 1 setting and 1 reminder in bills.toml.\n");
+    assert!(
+        stderr(&broken).starts_with("bills.toml, line 4: `-` (no timing)"),
+        "{}",
+        stderr(&broken)
+    );
+    assert!(stderr(&broken).contains("unread.toml, line 1:"), "{}", stderr(&broken));
+    assert_eq!(broken.status.code(), Some(1));
+    assert_eq!(
+        fresh.read("bills.toml"),
+        "recurring = true  #: reminders repeat, each by its timing\npending = '''\n1st  Rent  #: monthly, on the 1st\n-  Gym\n'''\n"
+    );
+    assert_eq!(
+        fresh.read("unread.toml"),
+        "recurring = \npending = '''\n1st  Rent\n'''\n",
+        "a file that doesn't read as TOML is left as it is"
+    );
+}
+
+/// With --explicit, the settings a file leaves out are written first, at their defaults —
+/// "(default)" in their annotations. A `#` comment that says the words annotate writes becomes an
+/// annotation, lined up with the rest; with --force, one that doesn't is written over too, a note
+/// of the user's own. The short flags combine.
+#[test]
+fn annotate_writes_defaults_explicitly_and_over_comments_by_force() {
+    let folder = Folder::new("annotate_flags");
+    folder.write(
+        "bills.toml",
+        "recurring = true\nurgency = 4  # pressing\npending = '''\n1st  Rent  # rent\n'''\n",
+    );
+    let explicit = folder.run(&["annotate", "bills", "--explicit"]);
+    assert_eq!(
+        (stdout(&explicit), explicit.status.code()),
+        (
+            "Annotated 4 settings in bills.toml (2 settings added at their defaults, 1 annotation refreshed).\n"
+                .to_owned(),
+            Some(0)
+        )
+    );
+    let explicit_text = concat!(
+        "recurring = true  #: reminders repeat, each by its timing\n",
+        "urgency = 4       #: pressing\n",
+        "notice = \"1 day\"  #: (default) starts reminding 1 day ahead of a date\n",
+        "sticky = false    #: (default) stops once its date has passed\n",
+        "pending = '''\n",
+        "1st  Rent  # rent\n",
+        "'''\n",
+    );
+    assert_eq!(folder.read("bills.toml"), explicit_text);
+    let forced = folder.run(&["annotate", "-ef", "bills"]);
+    assert_eq!(
+        stdout(&forced),
+        "Annotated 1 reminder in bills.toml (1 comment replaced).\n",
+        "every setting written, each annotated already"
+    );
+    assert_eq!(
+        folder.read("bills.toml"),
+        explicit_text.replace("# rent", "#: monthly, on the 1st"),
+        "a note of the user's own, written over"
+    );
+    assert_eq!(
+        stdout(&folder.run(&["annotate", "-af"])),
+        "Nothing to annotate: every setting and timing is annotated already.\n"
+    );
 }
 
 /// A reminder named is marked without a form: a to-do leaves its file for its record, and undoing
@@ -185,7 +366,7 @@ fn a_round_is_marked_and_the_reminder_stays() {
         month_day(-3)
     );
     folder.write("bills.toml", &text);
-    assert!(stdout(&folder.run(&["show"])).contains("(1 overdue)"), "pending from its latest date");
+    assert!(stdout(&folder.run(&["show"])).contains("(1 overdue)"), "overdue from its latest date");
     let marked = folder.run(&["mark", "bills", "Insurance", "--skipped"]);
     assert!(
         stdout(&marked).starts_with("Marked bills:Insurance postponed — the round of "),
@@ -198,6 +379,94 @@ fn a_round_is_marked_and_the_reminder_stays() {
         "Nothing due within 1 day.\n",
         "the default notice's"
     );
+}
+
+/// A recurring reminder named while nothing of it shows isn't marked: its next round is marked
+/// ahead of time with --ahead alone, so marking twice can't quietly take the next round. Undoing
+/// that early mark goes back to the round before it, which stays handled.
+#[test]
+fn a_named_round_ahead_takes_ahead_and_undoes_back_a_round() {
+    let folder = Folder::new("ahead");
+    let text = format!(
+        "recurring = true\nsticky = true\npending = '''\n{}  Insurance\n'''\n",
+        month_day(-3)
+    );
+    folder.write("bills.toml", &text);
+    folder.run(&["mark", "bills", "Insurance"]);
+    let before = folder.read("bills.done");
+    let again = folder.run(&["mark", "bills", "Insurance"]);
+    assert!(
+        stderr(&again).starts_with("error: \"Insurance\" isn't due in bills — its next round is "),
+        "{}",
+        stderr(&again)
+    );
+    assert!(stderr(&again).ends_with(": --ahead marks it ahead of time\n"), "{}", stderr(&again));
+    assert_eq!(again.status.code(), Some(2));
+    assert_eq!(folder.read("bills.done"), before, "nothing marked");
+    let ahead = folder.run(&["mark", "bills", "Insurance", "--ahead"]);
+    assert!(
+        stdout(&ahead).starts_with("Marked bills:Insurance handled — the round of "),
+        "{}",
+        stdout(&ahead)
+    );
+    folder.run(&["done", "bills", "Insurance", "--undo"]);
+    assert_eq!(
+        stdout(&folder.run(&["show"])),
+        "Nothing due within 1 day.\n",
+        "the round before is handled still"
+    );
+    let alone = folder.run(&["mark", "--ahead"]);
+    assert_eq!(alone.status.code(), Some(2), "--ahead names a reminder: {}", stderr(&alone));
+    let both = folder.run(&["mark", "bills", "Insurance", "--ahead", "--for-good"]);
+    assert_eq!(both.status.code(), Some(2), "ahead of a round, or out for good: {}", stderr(&both));
+}
+
+/// `done TOPIC REMINDER --undo` undoes the reminder's latest mark: a round undone makes it due
+/// again.
+#[test]
+fn done_undoes_a_round_by_name() {
+    let folder = Folder::new("done_round");
+    let text = format!(
+        "recurring = true\nsticky = true\npending = '''\n{}  Insurance\n'''\n",
+        month_day(-3)
+    );
+    folder.write("bills.toml", &text);
+    folder.run(&["mark", "bills", "Insurance"]);
+    let undone = folder.run(&["done", "bills", "Insurance", "--undo"]);
+    assert!(
+        stdout(&undone).starts_with("Undid bills:Insurance, handled on "),
+        "{}",
+        stdout(&undone)
+    );
+    assert_eq!(undone.status.code(), Some(0));
+    assert!(stdout(&folder.run(&["show"])).contains("(1 overdue)"), "due again");
+    assert_eq!(folder.read("bills.toml"), text, "its file untouched throughout");
+}
+
+/// What `done` can't read or undo it says: a record it can't read is told beside the list — never
+/// taken for nothing marked — and a mark that isn't there, or a topic, is an error.
+#[test]
+fn done_says_what_it_can_t_read_or_undo() {
+    let folder = Folder::new("done_errors");
+    folder.write("housefix.toml", "pending = '''\n-  Paint\n'''\n");
+    let never = folder.run(&["done", "housefix", "Paint", "--undo"]);
+    assert_eq!(stderr(&never), "error: \"Paint\" has no mark in housefix to undo\n");
+    assert_eq!(never.status.code(), Some(2));
+    let no_topic = folder.run(&["done", "bils"]);
+    assert!(stderr(&no_topic).starts_with("error: no topic bils: "), "{}", stderr(&no_topic));
+    assert_eq!(no_topic.status.code(), Some(2));
+    let bare = folder.run(&["done", "--undo"]);
+    assert_eq!(bare.status.code(), Some(2), "--undo names a reminder: {}", stderr(&bare));
+    folder.write("housefix.done", "not = [toml");
+    let listed = folder.run(&["done"]);
+    assert_eq!(stdout(&listed), "Nothing marked yet.\n");
+    assert!(stderr(&listed).starts_with("can't read "), "{}", stderr(&listed));
+    assert!(stderr(&listed).contains("housefix.done (terminalert keeps it"), "{}", stderr(&listed));
+    assert_eq!(listed.status.code(), Some(1));
+    let by_name = folder.run(&["done", "housefix", "Paint", "--undo"]);
+    assert!(stderr(&by_name).starts_with("error: can't read "), "{}", stderr(&by_name));
+    assert_eq!(by_name.status.code(), Some(2));
+    assert_eq!(folder.read("housefix.done"), "not = [toml", "never written over");
 }
 
 /// Picking needs a terminal; without one, it says what to do instead.
@@ -361,8 +630,14 @@ fn colour_is_as_asked() {
     );
     assert_eq!(shown(&["show", "--color", "never"]), "Due today: appointments:Dentist\n");
     assert_eq!(shown(&["show"]), "Due today: appointments:Dentist\n", "auto: no terminal here");
+    assert!(shown(&["schedule", "--color", "always"]).starts_with("\x1b[1mToday\x1b[0m\n"));
     assert!(
-        shown(&["schedule", "--color", "always"]).starts_with("\x1b[1mappointments.toml\x1b[0m")
+        shown(&["schedule", "appointments", "--color", "always"])
+            .starts_with("\x1b[1mToday\x1b[0m\n")
+    );
+    assert!(
+        shown(&["schedule", "appointments", "--words", "--color", "always"])
+            .starts_with("\x1b[1mappointments.toml\x1b[0m")
     );
     let wrong = folder.run(&["show", "--color", "sometimes"]);
     assert_eq!(wrong.status.code(), Some(2), "clap refuses it: {}", stderr(&wrong));

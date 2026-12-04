@@ -24,6 +24,12 @@ pub enum Error {
     )]
     NotEditable { path: PathBuf },
 
+    #[error(
+        "{} doesn't read as TOML, so its settings can't be set in a form — fix it in your editor",
+        path.display()
+    )]
+    SettingsUnreadable { path: PathBuf },
+
     #[error("can't read {} (terminalert keeps it; it isn't for editing): {message}", path.display())]
     DoneUnreadable { path: PathBuf, message: String },
 
@@ -45,11 +51,28 @@ pub enum Error {
     #[error("no reminder {reminder:?} in {topic}")]
     NoReminder { topic: String, reminder: String },
 
+    #[error("{reminder:?} has no mark in {topic} to undo")]
+    NoMark { topic: String, reminder: String },
+
     #[error("{reminder:?} has no date left in {topic} to mark")]
     NoRound { topic: String, reminder: String },
 
     #[error("{reminder:?} is in {topic} already — undoing would write it twice")]
     AlreadyThere { topic: String, reminder: String },
+
+    /// `next`: the round's key, as [`crate::timing::Occurrence::key`] writes it.
+    #[error(
+        "{reminder:?} isn't due in {topic} — its next round is {}: --ahead marks it ahead of time",
+        crate::render::key_words(next)
+    )]
+    NotDue { topic: String, reminder: String, next: String },
+
+    /// `later`: the later round's key, as [`crate::timing::Occurrence::key`] writes it.
+    #[error(
+        "{reminder:?} in {topic} has its round of {} marked too, which covers this one — undo that first",
+        crate::render::key_words(later)
+    )]
+    Covered { topic: String, reminder: String, later: String },
 
     /// `what`: the arguments that name it instead — "the TOPIC", "the TOPIC and the REMINDER".
     #[error("picking needs a terminal — or name {what}")]

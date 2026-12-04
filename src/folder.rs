@@ -387,4 +387,36 @@ mod tests {
         assert_eq!(topics[1].reminders.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A new topic's settings are set where its file shows them: each on its own commented-out
+    /// line, taken out of its comment, its note kept — and the file reads as they were asked.
+    #[test]
+    fn a_new_topic_s_settings_are_set_where_its_file_shows_them() {
+        let dir = scratch("set");
+        let topic = Topic::read(&new_topic(&dir, "car").unwrap()).unwrap();
+        let wanted = settings::Settings {
+            recurring: true,
+            notice: jiff::Span::new().weeks(2),
+            sticky: true,
+            urgency: settings::Urgency::new(4).unwrap(),
+        };
+        let set = topic.with_settings(&wanted, crate::render::setting_annotation).unwrap();
+        let made = std::fs::read_to_string(&topic.path).unwrap();
+        assert_eq!(set.lines().count(), made.lines().count(), "no line added");
+        let keys: Vec<&str> = made
+            .lines()
+            .zip(set.lines())
+            .filter(|(was, is)| was != is)
+            .map(|(was, is)| {
+                let (setting, note) = is.split_once('#').unwrap_or((is, ""));
+                assert!(was.starts_with("# ") && was.ends_with(note), "{was} → {is}");
+                setting.split_once(" =").map_or(setting, |(key, _)| key)
+            })
+            .collect();
+        assert_eq!(keys, ["recurring", "notice", "sticky", "urgency"]);
+        let read = Topic::parse(&topic.path, set);
+        assert!(read.problems.is_empty(), "{:?}", read.problems);
+        assert!(read.settings.differing_from(&wanted).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
